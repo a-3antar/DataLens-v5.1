@@ -148,13 +148,13 @@ DEFAULT_AI_RULES = """أنت محلل بيانات محترف ومهمتك إن�
 
 
 # قيود مشتركة مستقلة عن القواعد المخصصة التي قد يضيفها المستخدم.
+# قيود مشتركة مستقلة عن القواعد المخصصة التي قد يضيفها المستخدم.
 SQL_COMMON_CONSTRAINTS = """- الاستعلام للقراءة فقط: SELECT أو WITH تنتهي بـ SELECT؛ يُمنع أي تعديل أو إنشاء أو حذف للبيانات.
 - أنشئ استعلاماً واحداً فقط، ولا تضع عدة أوامر مفصولة بفواصل منقوطة.
 - لا تستخدم LIMIT أو TOP أو FETCH FIRST إلا إذا طلب المستخدم صراحةً عدداً محدداً من الصفوف.
 - لا تخمّن أسماء الجداول أو الأعمدة أو علاقات الربط. إذا لم تتوفر معلومة لازمة، استخدم أقرب بنية مؤكدة في SCHEMA ولا تختلق حقولاً.
-- أسماء الأعمدة العربية أو التي تحتوي مسافات تُكتب كمعرّفات بين علامتي اقتباس مزدوجتين، أما القيم النصية فتُكتب بين علامتي اقتباس مفردتين.
+- أسماء الأعمدة العربية أو التي تحتوي مسافات تُكتب كمعرّفات بين علامتي اقتباس مزدوجتين ("العمود")، أما القيم النصية فتُكتب بين علامتي اقتباس مفردتين. يُمنع استخدام backticks (`) إطلاقاً لأن DuckDB لا يقبلها.
 - الجداول المتاحة قد تكون مفلترة مسبقاً بفلاتر خارجية؛ لا تعِد تطبيقها ولا تخمّنها. أضف WHERE فقط للشروط التي ذكرها المستخدم صراحةً."""
-
 
 # قسم سياق المعرفة المُضاف للـ prompts (راجع core/knowledge_manager.py::build_context)
 KNOWLEDGE_RULES = (
@@ -165,9 +165,10 @@ KNOWLEDGE_RULES = (
 )
 
 # ── نسخ إنجليزية مختصرة للوضع الخفيف (Ollama) ─────────────────
+# ── نسخ إنجليزية مختصرة للوضع الخفيف (Ollama) ─────────────────
 SQL_CONSTRAINTS_LITE = """- Read-only: one single SELECT (or WITH ... SELECT). No data changes. No multiple statements.
 - Use table and column names exactly as written in SCHEMA. Never invent any.
-- Quote Arabic or spaced column names with double quotes; text values with single quotes.
+- Quote Arabic or spaced column names with double quotes ("col"); text values with single quotes. NEVER use backticks (`).
 - No LIMIT unless the user asks for a specific number of rows.
 - Tables may already be filtered externally: do not re-apply that. Add WHERE only for conditions the user stated."""
 

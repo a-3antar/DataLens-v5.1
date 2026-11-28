@@ -19,15 +19,33 @@ Abstract base class لكل محركات الـ AI.
 النماذج تُقطع ردودها أحياناً (سقف توكنات/مهلة) فيصل JSON ناقص الأقواس.
 بدل فشل العملية كلها وإعادة طلب كامل، يُرجَع آخر عنصر مكتمل ويُغلَق ما
 بقي مفتوحاً، فتُستخرج الاستعلامات المكتملة من خطة مقطوعة.
+
+🆕 تسجيل نص الـ prompt والرد في وضع DEBUG (_log_send_io):
+------------------------------------------------------------
+كل كلاس فرعي يعرّف send() يُغلَّف تلقائياً (عبر __init_subclass__) بحيث
+يُكتب في ملف اللوج عند مستوى DEBUG فقط:
+  - نص الـ prompt الكامل المُرسَل للمحرك.
+  - نص الرد الخام العائد (يحتوي عادةً SQL أو JSON الخطة) أو رسالة الخطأ.
+التغليف في الكلاس الأب يعني أن أي محرك جديد (أو موجود مثل
+OpenAICompatibleEngine) يحصل على نفس التسجيل دون تعديل في ملفه، وتشمل
+التغطية كل مستدعٍ لـ engine.send (ai_manager، knowledge_manager،
+dashboard_manager...). عند مستوى INFO وما فوقه لا يُبنى أي نص ولا يُكتب
+شيء (الفحص بـ isEnabledFor) فلا كلفة على الإنتاج.
+⚠️ الـ prompt قد يحتوي عينات من بيانات المستخدم — لذا هو DEBUG فقط.
+متغير البيئة DATALENS_LOG_PROMPT_MAX_CHARS (افتراضي 0 = بلا اقتطاع)
+يحدد سقف عدد الأحرف المكتوبة لكل نص عند الرغبة في تقليل حجم اللوج.
+SQL المنفَّذ فعلياً (بعد التصحيحات) يُسجَّل في core/query_engine.py.
 """
 
 
 from core.logger_config import trace_calls
 
+import os
 import re
 import json
 import logging
 from abc      import ABC, abstractmethod
+from functools import wraps
 from typing   import Optional
 
 logger = logging.getLogger(__name__)
@@ -42,6 +60,71 @@ CODE_BLOCK_PATTERN = re.compile(
     re.DOTALL
 )
 
+# سقف أحرف النص المسجَّل (prompt أو رد) في وضع DEBUG؛ 0 = بلا سقف
+try:
+    LOG_PROMPT_MAX_CHARS = int(os.getenv("DATALENS_LOG_PROMPT_MAX_CHARS", "0"))
+except ValueError:
+    LOG_PROMPT_MAX_CHARS = 0
+
+_PROMPT_LOGGED_FLAG = "__datalens_prompt_logged__"
+
+
+def _clip_for_log(text) -> str:
+    """اقتطاع نص طويل للوج حسب LOG_PROMPT_MAX_CHARS (مع ذكر الطول الأصلي)."""
+    text = str(text)
+    if LOG_PROMPT_MAX_CHARS > 0 and len(text) > LOG_PROMPT_MAX_CHARS:
+        return text[:LOG_PROMPT_MAX_CHARS] + f"\n... [مقتطع — الطول الكلي {len(text)} حرف]"
+    return text
+
+
+def _wrap_send_with_io_logging(send):
+    """
+    تغليف دالة send لمحرك محدد بتسجيل الـ prompt والرد عند DEBUG.
+    لا يغيّر التوقيع ولا القيمة المرجعة، ولا يرمي استثناءً من التسجيل نفسه.
+    """
+    if getattr(send, _PROMPT_LOGGED_FLAG, False):
+        return send
+
+    @wraps(send)
+    def wrapper(self, *args, **kwargs):
+        log_on = logger.isEnabledFor(logging.DEBUG)
+        if log_on:
+            try:
+                prompt = args[0] if args else kwargs.get("prompt", "")
+                logger.debug(
+                    "AI PROMPT | engine=%s | model=%s | chars=%d\n%s\n%s\n%s",
+                    type(self).__name__, self.model, len(str(prompt)),
+                    "─" * 20 + " PROMPT START " + "─" * 20,
+                    _clip_for_log(prompt),
+                    "─" * 21 + " PROMPT END " + "─" * 21,
+                )
+            except Exception:
+                pass   # التسجيل مساعد فقط — لا يجوز أن يعطّل الإرسال
+
+        result = send(self, *args, **kwargs)
+
+        if log_on:
+            try:
+                if isinstance(result, dict) and result.get("ok"):
+                    logger.debug(
+                        "AI RESPONSE | engine=%s | chars=%d\n%s\n%s\n%s",
+                        type(self).__name__, len(result.get("text", "")),
+                        "─" * 19 + " RESPONSE START " + "─" * 19,
+                        _clip_for_log(result.get("text", "")),
+                        "─" * 20 + " RESPONSE END " + "─" * 20,
+                    )
+                else:
+                    logger.debug(
+                        "AI RESPONSE FAILED | engine=%s | error=%s",
+                        type(self).__name__, (result or {}).get("error"),
+                    )
+            except Exception:
+                pass
+        return result
+
+    setattr(wrapper, _PROMPT_LOGGED_FLAG, True)
+    return wrapper
+
 
 class BaseEngine(ABC):
     """
@@ -51,11 +134,21 @@ class BaseEngine(ABC):
         - get_models()  → قائمة النماذج المتاحة
         - send()        → إرسال prompt وإرجاع رد نصي
         - status()      → التحقق من أن المحرك يعمل
+
+    send() في كل كلاس فرعي يُغلَّف تلقائياً بتسجيل الـ prompt/الرد عند
+    DEBUG (راجع توثيق الوحدة أعلاه).
     """
 
     # هل يدعم المحرك (والنموذج المختار عادةً) وضع JSON الأصلي؟ المحركات
     # الفرعية تضبطه؛ القيمة False تعني أن json_mode في send() يُتجاهل.
     supports_json_mode = False
+
+    def __init_subclass__(cls, **kwargs):
+        """تغليف send المعرَّفة في الكلاس الفرعي نفسه بتسجيل DEBUG للـ prompt."""
+        super().__init_subclass__(**kwargs)
+        own_send = cls.__dict__.get("send")
+        if callable(own_send):
+            cls.send = _wrap_send_with_io_logging(own_send)
 
     @trace_calls
     def __init__(self, api_key: str = "", model: str = "", timeout: int = 30):

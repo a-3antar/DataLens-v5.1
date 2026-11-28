@@ -5,12 +5,21 @@ core/query_engine.py
 لا يكتب في قاعدة البيانات — يقرأ فقط، ولا يُعدّل أي بيانات دائمة على
 الإطلاق (project.db لا يُلمس هنا إطلاقاً في أي مسار).
 
+توحيد اقتباس المعرّفات (backticks → "..."):
+----------------------------------------------
+بعض نماذج AI (خصوصاً المدرَّبة على MySQL) تكتب أسماء الأعمدة بين
+backticks (`العمود`)، وDuckDB لا يقبلها (Parser Error عند "`"). قبل أي
+فحص أو تنفيذ، تُحوَّل كل المعرّفات المحاطة بـ backticks إلى صيغة
+DuckDB القياسية ("العمود") عبر _normalize_identifier_quotes، دون لمس
+أي شيء داخل النصوص الحرفية '...'. التحويل حتمي ولا يستدعي AI، فيوفّر
+محاولة كاملة كانت تُستهلك على خطأ صياغة بحت.
+
 تصحيح تلقائي لأسماء الأعمدة (مرحلتان):
 ------------------------------------------
 نماذج AI المحلية (مثل Qwen) تُخطئ أحياناً في اسم عمود مذكور بوضوح في
 الـ schema (مثلاً تكتب "سليم" بدل "السليم"، أو "الحالة" بدل "الحاله").
 
-  ١) 🆕 استباقي (_precorrect_columns): قبل التنفيذ الأول نقارن كل معرّف
+  ١) استباقي (_precorrect_columns): قبل التنفيذ الأول نقارن كل معرّف
      مقتبس بعلامتي اقتباس مزدوجتين في الـ SQL بأعمدة الجداول المحمَّلة
      فعلاً (متاحة مجاناً بعد التحميل). الاسم الذي لا وجود له ويطابق
      عموداً واحداً بثقة (تطابق تام بعد توحيد الإملاء العربي ه/ة أ/ا...
@@ -24,7 +33,7 @@ core/query_engine.py
      لتصحيح الاستعلام وإعادة تنفيذه — بدل استهلاك محاولة كاملة من
      محاولات الذكاء الاصطناعي على خطأ يمكن حله فوراً بدون استدعاء AI.
 
-🆕 كاش الجداول المحمَّلة (راجع _TABLE_CACHE أدناه):
+كاش الجداول المحمَّلة (راجع _TABLE_CACHE أدناه):
 ------------------------------------------------------
 خطة QA/Story تُنفِّذ عدة استعلامات متتالية على نفس البيانات، وكان كل
 استعلام يُعيد قراءة كل جداول المشروع من SQLite. الآن يُحفظ DataFrame
@@ -38,7 +47,7 @@ core.project_db.file_signature (مشتركة مع كاش الإعدادات) —
 الـ DataFrames المخزَّنة تُسجَّل في DuckDB قراءةً فقط ولا يعدّلها أحد؛
 المستهلكون الآخرون (مثل knowledge_manager) يقرؤون نسخهم الخاصة.
 
-🆕 فلاتر لوحات المعلومات = طبقة بيانات منفصلة (views):
+فلاتر لوحات المعلومات = طبقة بيانات منفصلة (views):
 ---------------------------------------------------------
 لم يعد QueryEngine يبني أي WHERE أو view مؤقتة في DuckDB. فلاتر كل لوحة
 تُحفظ كـ views دائمة داخل project.db (راجع core/dashboard_views.py)،
@@ -102,6 +111,31 @@ _QUOTED_IDENT = re.compile(r'"([^"]+)"')
 # اسم مُعرَّف داخل الاستعلام نفسه (AS "x") أو CTE ("x" AS (...)) → ليس عموداً
 _DEFINED_ALIAS = re.compile(r'\bAS\s+"([^"]+)"', re.IGNORECASE)
 _DEFINED_CTE = re.compile(r'"([^"]+)"\s+AS\s*\(', re.IGNORECASE)
+
+# معرّف بين backticks (`name`) — `` بداخله تعني backtick حرفياً (هروب MySQL)
+_BACKTICK_IDENT = re.compile(r"`((?:[^`]|``)*)`")
+
+
+@trace_calls
+def _normalize_identifier_quotes(sql: str) -> tuple[str, bool]:
+    """
+    تحويل المعرّفات المحاطة بـ backticks إلى علامتي اقتباس مزدوجتين
+    (صيغة DuckDB). النصوص الحرفية '...' تُترك كما هي تماماً، وعلامة "
+    داخل الاسم تُضاعف للهروب. يرجع (sql, هل_تغيّر_شيء).
+    """
+    if "`" not in sql:
+        return sql, False
+
+    @trace_calls
+    def _swap(match: re.Match) -> str:
+        name = match.group(1).replace("``", "`").replace('"', '""')
+        return f'"{name}"'
+
+    parts = _STRING_LITERAL_SPLIT.split(sql)
+    # الأجزاء الزوجية = كود SQL، والفردية = نصوص حرفية لا تُمس
+    for i in range(0, len(parts), 2):
+        parts[i] = _BACKTICK_IDENT.sub(_swap, parts[i])
+    return "".join(parts), True
 
 
 @trace_calls
@@ -311,7 +345,7 @@ class QueryEngine:
         return loaded
 
     # ──────────────────────────────────────────────────────────
-    #  🆕 تصحيح استباقي لأسماء الأعمدة (قبل التنفيذ الأول)
+    #  تصحيح استباقي لأسماء الأعمدة (قبل التنفيذ الأول)
     # ──────────────────────────────────────────────────────────
 
     @trace_calls
@@ -453,11 +487,16 @@ class QueryEngine:
         "auto_fixes" (اختياري): قائمة تصحيحات تلقائية طُبّقت على أسماء
         أعمدة قبل نجاح التنفيذ (استباقية أو بعد خطأ DuckDB)، مثل
         [{"from": "سليم", "to": "السليم"}]. "sql" يحمل الاستعلام الذي
-        نُفِّذ فعلاً بعد هذه التصحيحات.
+        نُفِّذ فعلاً بعد هذه التصحيحات (وبعد توحيد اقتباس المعرّفات).
         """
         sql = sql.strip()
         if not sql:
             return {"ok": False, "error": "الاستعلام فارغ"}
+
+        # توحيد اقتباس المعرّفات (backticks → "...") قبل الفحص والتنفيذ
+        sql, quotes_fixed = _normalize_identifier_quotes(sql)
+        if quotes_fixed:
+            logger.info("Identifier quotes normalized (backticks -> double quotes)")
 
         # فحص الأمان أولاً
         check = self.validate(sql)
@@ -482,8 +521,9 @@ class QueryEngine:
             if result["ok"]:
                 if auto_fixes:
                     result["auto_fixes"] = auto_fixes
-                    result["sql"] = current_sql
                     logger.info("Query succeeded after auto-fixing columns: %s", auto_fixes)
+                if auto_fixes or quotes_fixed:
+                    result["sql"] = current_sql
                 return result
 
             # نحاول تصحيح اسم عمود تلقائياً فقط لو كان الخطأ من هذا النوع
@@ -491,6 +531,7 @@ class QueryEngine:
             if not fix or attempt >= _MAX_AUTO_FIX_ATTEMPTS:
                 if auto_fixes:
                     result["auto_fixes"] = auto_fixes
+                if auto_fixes or quotes_fixed:
                     result["sql"] = current_sql
                 return result
 

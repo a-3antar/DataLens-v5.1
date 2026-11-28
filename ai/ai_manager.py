@@ -35,12 +35,13 @@ ask/tell_story/answer_question تضيف سياق المعرفة المخزَّن
 🆕 Smart Value Resolver (القيم النصية التي لا تطابق البيانات):
 ------------------------------------------------------------------
 ask(resolve_values=True) — يُفعَّل من صفحة المحادثة فقط — إن نجح تنفيذ
-SQL ورجع 0 صف، يُمرَّر الـ SQL إلى core.value_resolver.ValueResolver
-(راجع ذلك الملف للمنطق الكامل) لاكتشاف شرط نصي على عمود تصنيفي لا
-تطابق قيمته البيانات الفعلية:
+SQL وكانت النتيجة "فارغة فعلياً" (راجع _is_effectively_empty)، يُمرَّر
+الـ SQL إلى core.value_resolver.ValueResolver (راجع ذلك الملف للمنطق
+الكامل) لاكتشاف شرط نصي على عمود تصنيفي لا تطابق قيمته البيانات
+الفعلية:
   - تصحيح تلقائي مؤكد → يُعاد تنفيذ الـ SQL المصحَّح مرة واحدة،
     وتُضاف للنتيجة "value_fixes" لإظهار التصحيح للمستخدم.
-  - أكثر من احتمال → تبقى النتيجة 0 صف وتُضاف "value_resolution"
+  - أكثر من احتمال → تبقى النتيجة فارغة وتُضاف "value_resolution"
     (status/items/sql الأصلي) ليعرض ui/chat.py قائمة الاختيار.
     بعد اختيار المستخدم تُنفِّذ apply_value_choices الـ SQL المعدَّل
     (تعديل مواضع الـ literals فقط) دون أي استدعاء AI جديد لتوليد SQL.
@@ -52,13 +53,22 @@ resolve_values=False فلا يتغير سلوك لوحات المعلومات.
 قصير عند الحاجة فقط لاقتراح كتابات بديلة (ترجمة/تحويل حروف) تُتحقق
 لاحقاً من وجودها فعلاً في العمود.
 
+🆕 "فارغ فعلياً" وليس 0 صف فقط (_is_effectively_empty):
+-----------------------------------------------------------
+استعلام تجميعي بلا GROUP BY (SUM/AVG/COUNT...) لا يرجع صفر صفوف أبداً:
+يرجع صفاً واحداً قيمته NULL (أو 0 لـ COUNT) حتى لو لم يطابق شرط WHERE أي
+صف — مثل WHERE "العميل" = 'جيك' والمخزَّن JAKE. لذلك يُعدّ الاستعلام
+فارغاً فعلياً عند: 0 صف، أو صف واحد كل قيمه NULL/صفر. الـ Resolver آمن
+في الحالة الأخيرة لأنه يفحص كل شرط نصي على حدة، فإن كانت كل الشروط
+تطابق البيانات فعلاً (والصفر نتيجة حقيقية) رجع not_applicable ولم يتغير شيء.
+
 🆕 Value Resolver داخل خطط الاستعلامات (سؤال وجواب + Story):
 -----------------------------------------------------------------
 الاستعلامات الفرعية في خطة answer_question/tell_story (تُنفَّذ عبر
 _run_planned_query) كانت لا تمر بالـ Resolver، فشرط مثل
-ILIKE '%سانا جاز%' على قيمة مخزَّنة "SANA - GAS" يرجع 0 صف بصمت ويُنتج
-إجابة متناقضة ("لا توجد بيانات" مع أرقام العميل من استعلام آخر).
-الآن _run_planned_query(resolve_values=True) تعالج نتيجة الصفر عبر
+ILIKE '%سانا جاز%' على قيمة مخزَّنة "SANA - GAS" يرجع نتيجة فارغة بصمت
+ويُنتج إجابة متناقضة ("لا توجد بيانات" مع أرقام العميل من استعلام آخر).
+الآن _run_planned_query(resolve_values=True) تعالج النتيجة الفارغة عبر
 _resolve_planned_zero_rows، وبما أنه لا يوجد مستخدم ليختار وسط خطة
 متعددة الاستعلامات:
   - تصحيح مؤكد → يُطبَّق ويُعاد التنفيذ، وتُجمَّع "value_fixes" في
@@ -78,6 +88,9 @@ _resolve_planned_zero_rows، وبما أنه لا يوجد مستخدم ليخت
   ٢) _parse_story_queries متسامحة: json.loads ثم repair_truncated_json
      (للرد المقطوع) ثم استخراج أزواج title/sql بـ regex (للاقتباسات غير
      المهرَّبة). لا تغيير في شكل المخرجات.
+     كما تحذف الاستعلامات المكررة (نفس الـ SQL بعد توحيد المسافات
+     وحالة الأحرف) لأن النماذج الصغيرة تكرر أحياناً نفس الاستعلام عدة
+     مرات في الخطة، فيُهدر تنفيذاً ويضلّل مرحلة كتابة الإجابة.
 """
 
 from core.logger_config import trace_calls
@@ -131,6 +144,35 @@ _MAX_SCHEMA_FIX_STEPS = 3
 _PLAN_ITEM_RE = re.compile(
     r'"title"\s*:\s*"(.*?)"\s*,\s*"sql"\s*:\s*"(.*?)"\s*\}', re.DOTALL
 )
+
+
+@trace_calls
+def _is_effectively_empty(df) -> bool:
+    """
+    هل نتيجة الاستعلام "فارغة فعلياً"؟ (راجع توثيق الوحدة)
+    - 0 صف، أو
+    - صف واحد كل قيمه NULL أو صفر رقمي: هذا ما يرجعه استعلام تجميعي
+      بلا GROUP BY (SUM/COUNT/AVG...) عندما لا يطابق شرط WHERE أي صف.
+    تُستخدم فقط لتقرير هل يُجرَّب Smart Value Resolver؛ والـ Resolver
+    نفسه يرفض التصحيح لو كانت كل الشروط تطابق البيانات فعلاً، فالخطأ
+    الإيجابي هنا (صفر حقيقي) غير ضار.
+    """
+    if df is None or len(df) == 0:
+        return True
+    if len(df) != 1:
+        return False
+    for value in df.iloc[0].tolist():
+        if value is None:
+            continue
+        try:
+            if value != value:          # NaN
+                continue
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+                continue
+        except Exception:
+            pass
+        return False
+    return True
 
 
 @trace_calls
@@ -278,7 +320,7 @@ class AIManager:
                  لشروط ذكرها المستخدم في سؤال الخلية نفسه.
 
         resolve_values: 🆕 تفعيل Smart Value Resolver عندما ينجح التنفيذ
-                 ويرجع 0 صف (راجع توثيق الوحدة أعلاه). الافتراضي False.
+                 وتكون النتيجة فارغة فعلياً (راجع توثيق الوحدة). الافتراضي False.
 
         يرجع:
         {
@@ -397,8 +439,9 @@ class AIManager:
                     "tries"     : attempt,
                     "auto_fixes": run_result.get("auto_fixes"),
                 }
-                # 🆕 نجاح التنفيذ بصفر صفوف (وليس خطأ SQL) → Smart Value Resolver
-                if resolve_values and run_result["rows"] == 0:
+                # 🆕 نجاح التنفيذ بنتيجة فارغة فعلياً (0 صف، أو تجميع كله NULL/صفر
+                # — وليس خطأ SQL) → Smart Value Resolver
+                if resolve_values and _is_effectively_empty(run_result["df"]):
                     result = self._resolve_zero_rows(result, dashboard_id)
                 return result
 
@@ -467,7 +510,7 @@ class AIManager:
     @trace_calls
     def _resolve_zero_rows(self, result: dict, dashboard_id: Optional[str] = None) -> dict:
         """
-        معالجة نتيجة ناجحة بصفر صفوف عبر ValueResolver (راجع توثيق الوحدة).
+        معالجة نتيجة ناجحة فارغة فعلياً عبر ValueResolver (راجع توثيق الوحدة).
         لا ترمي استثناءً أبداً: أي خلل يُسجَّل وتُرجع النتيجة الأصلية كما هي.
         """
         try:
@@ -526,7 +569,7 @@ class AIManager:
     @trace_calls
     def _resolve_planned_zero_rows(self, out: dict, sql: str, dashboard_id: Optional[str] = None) -> dict:
         """
-        🆕 معالجة استعلام فرعي (من خطة QA/Story) رجع بصفر صفوف عبر
+        🆕 معالجة استعلام فرعي (من خطة QA/Story) نتيجته فارغة فعلياً عبر
         ValueResolver. على عكس ask() لا يوجد مستخدم ليختار وسط خطة
         متعددة الاستعلامات، لذا:
           - تصحيح مؤكد → إعادة تنفيذ الـ SQL المصحَّح واستبدال النتيجة
@@ -621,7 +664,7 @@ class AIManager:
         بقية الأنواع) — فتُعاد توليد خطة استعلامات جديدة تلقائياً في
         أول تحديث تالٍ، دون أي تعديل إضافي مطلوب هنا.
 
-        🆕 الاستعلامات التي ترجع بصفر صفوف بسبب قيمة نصية لا تطابق
+        🆕 الاستعلامات التي ترجع نتيجة فارغة فعلياً بسبب قيمة نصية لا تطابق
         البيانات تُصحَّح تلقائياً عند التأكد (راجع _run_planned_query)؛
         ما صُحِّح يُعاد في "value_fixes".
 
@@ -920,16 +963,18 @@ class AIManager:
         """
         تنفيذ استعلام واحد من خطة (Story/Q&A) مع نفس مستويات التصحيح
         المستخدمة في ask():
-          ١) QueryEngine.run (يصحّح أسماء الأعمدة تلقائياً من Candidate bindings).
+          ١) QueryEngine.run (يوحّد اقتباس المعرّفات ويصحّح أسماء الأعمدة
+             تلقائياً من Candidate bindings).
           ٢) _try_schema_column_fix: تصحيح من الـ Schema (حتى
              _MAX_SCHEMA_FIX_STEPS مرات) — مجاني، لا يستهلك محاولة.
           ٣) لو بقي الخطأ وallow_ai_fix: يُعاد الـ SQL الخاطئ مع رسالة الخطأ
              للـ AI عبر builder.build + build_error_retry، ثم يُنفَّذ
              الناتج. العدد الكلي للتنفيذات = self.max_tries (مثل ask()).
-          ٤) 🆕 resolve_values: لو نجح التنفيذ ورجع 0 صف تُعالَج القيم
-             النصية غير المطابقة عبر _resolve_planned_zero_rows (تصحيح
-             مؤكد أو value_hint). افتراضياً False (طبقتا المعرفة ب وج
-             لا تحتاجانه).
+          ٤) 🆕 resolve_values: لو نجح التنفيذ وكانت النتيجة فارغة فعلياً
+             (_is_effectively_empty: 0 صف أو تجميع كله NULL/صفر) تُعالَج
+             القيم النصية غير المطابقة عبر _resolve_planned_zero_rows
+             (تصحيح مؤكد أو value_hint). افتراضياً False (طبقتا المعرفة
+             ب وج لا تحتاجانه).
 
         يرجع: {"ok", "sql", "df", "rows", "ai_fixes"} عند النجاح
         (+ "value_fixes"/"value_hint" اختيارياً)، أو
@@ -960,7 +1005,7 @@ class AIManager:
                     "ok": True, "sql": run.get("sql", current),
                     "df": run["df"], "rows": run["rows"], "ai_fixes": ai_fixes,
                 }
-                if resolve_values and run["rows"] == 0:
+                if resolve_values and _is_effectively_empty(run["df"]):
                     out = self._resolve_planned_zero_rows(out, out["sql"], dashboard_id)
                 return out
 
@@ -1015,6 +1060,10 @@ class AIManager:
           ٢) engine.repair_truncated_json للرد المقطوع.
           ٣) regex لأزواج title/sql عندما تكون الاقتباسات المزدوجة داخل
              SQL غير مهرَّبة (JSON غير صالح).
+
+        🆕 حذف الاستعلامات المكررة: نفس الـ SQL بعد توحيد المسافات وحالة
+        الأحرف يُحتفظ به مرة واحدة فقط (النماذج الصغيرة تكرر أحياناً نفس
+        الاستعلام في الخطة)، ثم يُقتطع العدد عند max_queries.
         """
         text = self.engine.clean_response(text)
         queries = None
@@ -1049,13 +1098,22 @@ class AIManager:
             return {"ok": False, "error": "تعذر تحليل خطة الاستعلامات (JSON غير صالح)"}
 
         cleaned = []
-        for q in queries[:max_queries]:
+        seen_sql = set()
+        for q in queries:
             if not isinstance(q, dict):
                 continue
             sql = str(q.get("sql", "")).strip()
             title = str(q.get("title", "")).strip() or "بيانات"
-            if sql:
-                cleaned.append({"title": title, "sql": sql})
+            if not sql:
+                continue
+            fingerprint = " ".join(sql.split()).lower()
+            if fingerprint in seen_sql:
+                logger.info("Duplicate planned query dropped: %s", title)
+                continue
+            seen_sql.add(fingerprint)
+            cleaned.append({"title": title, "sql": sql})
+            if len(cleaned) >= max_queries:
+                break
 
         if not cleaned:
             return {"ok": False, "error": "لا يوجد استعلام SQL صالح ضمن الخطة"}
@@ -1095,8 +1153,8 @@ class AIManager:
         بعضها، تُكتب الإجابة من الناجح فقط ويُبلَّغ AI بالفاشل (قسم
         FAILED QUERIES) ليذكره كقيد بدل بناء أرقام عليه.
 
-        🆕 الاستعلامات التي رجعت بصفر صفوف بسبب قيمة نصية لا تطابق
-        البيانات (مثل «سانا جاز» مقابل SANA - GAS) تمر بالـ Value
+        🆕 الاستعلامات التي رجعت فارغة فعلياً (0 صف، أو تجميع NULL) بسبب
+        قيمة نصية لا تطابق البيانات (مثل «جيك» مقابل JAKE) تمر بالـ Value
         Resolver: التصحيح المؤكد يُطبَّق ويُعاد في "value_fixes"، وغير
         المؤكد يصل كتلميح لقسم NOTES في مرحلة الإجابة.
 
@@ -1188,7 +1246,7 @@ class AIManager:
         value_notes = []
         # 🆕 كل استعلام يمر عبر الدالة الموحّدة _run_planned_query: تصحيح تلقائي
         # للأعمدة ثم إعادة الـ SQL الفاشل للـ AI (حتى self.max_tries) مثل ask()،
-        # ثم Value Resolver لو رجع بصفر صفوف (resolve_values=True).
+        # ثم Value Resolver لو كانت النتيجة فارغة فعلياً (resolve_values=True).
         for q in queries_plan:
             sql = str(q.get("sql", "")).strip()
             title = str(q.get("title") or "بيانات").strip()
@@ -1202,7 +1260,7 @@ class AIManager:
             if run_result["ok"]:
                 all_value_fixes.extend(run_result.get("value_fixes") or [])
                 if run_result.get("value_hint"):
-                    value_notes.append(f"استعلام «{title}» رجع 0 صف: {run_result['value_hint']}")
+                    value_notes.append(f"استعلام «{title}» رجع فارغاً: {run_result['value_hint']}")
                 executed.append({
                     "title": title, "sql": run_result.get("sql", sql),
                     "ok": True, "df": run_result["df"], "rows": run_result["rows"],
