@@ -568,10 +568,15 @@ def _flush_pending_summary(ai) -> None:
     if not pending:
         return
     try:
-        r = ai.summarize_qa_memory(
-            st.session_state.get(_SUMMARY_KEY, ""),
-            pending.get("question", ""), pending.get("answer", ""),
-        )
+        # 🆕 كل أدوار الجلسة بما فيها الأخير (المعلَّق): AIManager يلخّص فقط
+        # الدور الذي خرج لتوّه من نافذة الذاكرة، ويتخطى (skipped) قبل ذلك بلا
+        # استدعاء AI. الدور المعلَّق يكون عادةً مضافاً للسجل أصلاً؛ لو لم يكن
+        # آخر عنصر في history فيُضاف هنا قبل التمرير.
+        history = _build_qa_history()
+        last_turn = {"question": pending.get("question", ""), "answer": pending.get("answer", "")}
+        if not history or history[-1] != last_turn:
+            history.append(last_turn)
+        r = ai.summarize_qa_memory(st.session_state.get(_SUMMARY_KEY, ""), history=history)
         if r.get("ok") and r.get("summary"):
             st.session_state[_SUMMARY_KEY] = r["summary"]
     except Exception as e:

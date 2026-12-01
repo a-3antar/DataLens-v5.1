@@ -18,6 +18,28 @@ core/knowledge_manager.py
   يُرفض. يُخزَّن معه الـ SQL ولقطة صغيرة من النتيجة.
 الطبقتان ب وج تُرسلان temperature=0.0 صراحةً ولا تعتمدان على إعدادات المشروع.
 
+🆕 وضع Ollama الخفيف (lite) للطبقتين ب وج:
+---------------------------------------------
+lite = ai.engine من نوع OllamaEngine (_is_local). المحركات السحابية بلا أي
+تغيير. النماذج المحلية الصغيرة (num_ctx≈4096) تقتطع بداية الـ prompt (حيث
+القواعد) وتقطع ردودها، فمع Ollama فقط:
+  - الطبقة ب: دفعة أعمدة OLLAMA_SEMANTIC_CHUNK_COLUMNS (6) بدل 20 في استدعاء
+    واحد، وقواعد إنجليزية مختصرة (_SEMANTIC_RULES_LITE ≤ 40% من الأصل)، وقيم
+    فئوية/عينات صفوف أقل في الـ prompt. ملاحظة جودة تُسجَّل لو لم يغطِّ الرد
+    كل أعمدة الدفعة (يحدث مع الرد المقطوع المُصلَح).
+  - الطبقة ج: prompt الخطة مضغوط (قواعد lite + schema مقلَّص بأول
+    OLLAMA_MAX_TABLES جداول مع أولوية الأعمدة الرقمية والتاريخية + COLUMN
+    NAMES + سياق معرفة بسقف OLLAMA_KNOWLEDGE_MAX_CHARS) ضمن ميزانية الأحرف
+    (num_ctx − OLLAMA_NUM_PREDICT_KNOWLEDGE) × 2.2 × 0.85 مع سقف 74% من
+    num_ctx؛ وعدد استعلامات الخطة OLLAMA_INSIGHT_QUERIES بدل
+    KNOWLEDGE_INSIGHT_QUERIES؛ ومرحلة الكتابة تعرض حتى OLLAMA_ANSWER_ROWS صفاً
+    لكل استعلام (التحقق من الأرقام يبقى على النتيجة كاملة).
+  - كل الطلبات (_send_ai): max_output_tokens=OLLAMA_NUM_PREDICT_KNOWLEDGE
+    وjson_mode=True (format="json" في Ollama — لا JSON Schema).
+  - الردود (_ask_json): engine.extract_json_object بدل json.loads المباشر — يتحمل
+    أسوار markdown ويصلح JSON المقطوع بإرجاع آخر عنصر مكتمل.
+  - قواعد الخطة والكتابة إنجليزية مختصرة (≤ 40% من الأصل)؛ النصوص الناتجة بالعربية.
+
 التخزين (sqlite3 مباشرة على project.db — بلا تعديل في core/project_db.py)
 --------------------------------------------------------------------------
 - project_knowledge: المفتاح الأساسي (scope, table_alias, column_name, layer,
@@ -71,11 +93,15 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from ai.ollama import OllamaEngine
 from config import (
     PROJECTS_DIR, KNOWLEDGE_CONTEXT_MAX_CHARS, KNOWLEDGE_TOP_VALUES,
     KNOWLEDGE_CATEGORICAL_MAX_DISTINCT, KNOWLEDGE_MAX_INSIGHTS,
     KNOWLEDGE_INSIGHT_QUERIES, KNOWLEDGE_INSIGHT_SNAPSHOT_ROWS,
     KNOWLEDGE_JOB_STALE_MINUTES, KNOWLEDGE_MAX_CORRELATIONS,
+    OLLAMA_SEMANTIC_CHUNK_COLUMNS, OLLAMA_NUM_PREDICT_KNOWLEDGE,
+    OLLAMA_INSIGHT_QUERIES, OLLAMA_KNOWLEDGE_MAX_CHARS, OLLAMA_ANSWER_ROWS,
+    OLLAMA_CHARS_PER_TOKEN,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,6 +121,14 @@ _SAMPLE_ROWS_FOR_AI = 8
 _INSIGHT_PROMPT_ROWS = 60
 _CORR_MAX_COLUMNS = 15
 _CORR_MIN_ABS = 0.3
+
+# 🆕 lite: حدود إضافية لتصغير الـ prompt (راجع توثيق الوحدة)
+_LITE_SAMPLE_ROWS_FOR_AI = 4         # صفوف العينة في prompt الطبقة ب
+_LITE_TOP_VALUES = 6                 # قيم فئوية/عينات لكل عمود في prompt الطبقة ب
+_LITE_BUDGET_RATIO = 0.85            # نفس ثوابت ai/prompt_builder (ميزانية أحرف الـ prompt)
+_LITE_MAX_CTX_FRACTION = 0.74
+_DEFAULT_LITE_NUM_CTX = 4096
+_LITE_COLUMN_TRIM_STEPS = (12, 8, 6)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS project_knowledge (
@@ -627,11 +661,23 @@ _AI_TEMPERATURE = 0.0
 
 
 @trace_calls
+def _is_local(ai) -> bool:
+    """lite = محرك الـ AI من نوع OllamaEngine (راجع توثيق الوحدة)."""
+    return isinstance(getattr(ai, "engine", None), OllamaEngine)
+
+
+@trace_calls
 def _send_ai(ai, prompt: str, start: float) -> dict:
-    """إرسال prompt بحرارة 0.0 مع احترام max_tries/retry_delay/story_timeout والميزانية الكلية."""
+    """
+    إرسال prompt بحرارة 0.0 مع احترام max_tries/retry_delay/story_timeout والميزانية الكلية.
+    🆕 lite: يُرسَل أيضاً max_output_tokens=OLLAMA_NUM_PREDICT_KNOWLEDGE وjson_mode=True
+    (كل ردود الطبقتين ب وج JSON). السحابي بلا تغيير.
+    """
     last = ""
+    extra = ({"max_output_tokens": OLLAMA_NUM_PREDICT_KNOWLEDGE, "json_mode": True}
+             if _is_local(ai) else {})
     for attempt in range(1, ai.max_tries + 1):
-        r = ai.engine.send(prompt, _AI_TEMPERATURE, timeout_override=ai.story_timeout)
+        r = ai.engine.send(prompt, _AI_TEMPERATURE, timeout_override=ai.story_timeout, **extra)
         if r["ok"]:
             return r
         last = r.get("error", "")
@@ -647,12 +693,23 @@ def _send_ai(ai, prompt: str, start: float) -> dict:
 
 @trace_calls
 def _ask_json(ai, prompt: str, start: float) -> dict:
-    """إرسال + تحليل JSON (يُعاد الإرسال عند رد غير صالح حتى max_tries)."""
+    """
+    إرسال + تحليل JSON (يُعاد الإرسال عند رد غير صالح حتى max_tries).
+    🆕 lite: engine.extract_json_object (يتحمل أسوار markdown ويصلح JSON المقطوع
+    بإرجاع آخر عنصر مكتمل) بدل json.loads المباشر؛ يُضاف "repaired" للنتيجة.
+    """
     last = ""
+    local = _is_local(ai)
     for _ in range(ai.max_tries):
         r = _send_ai(ai, prompt, start)
         if not r["ok"]:
             return r
+        if local:
+            parsed = ai.engine.extract_json_object(r["text"])
+            if parsed["ok"]:
+                return {"ok": True, "data": parsed["data"], "repaired": bool(parsed.get("repaired"))}
+            last = parsed["error"]
+            continue
         text = ai.engine.clean_response(r["text"])
         try:
             obj = json.loads(text[text.index("{"):text.rindex("}") + 1])
@@ -681,6 +738,19 @@ def _str_list(value, max_items: int, limit: int) -> list:
     return out[:max_items]
 
 
+@trace_calls
+def _lite_budget_chars(ai) -> int:
+    """
+    ميزانية أحرف prompts الطبقتين ب وج في lite: (num_ctx − OLLAMA_NUM_PREDICT_KNOWLEDGE)
+    × OLLAMA_CHARS_PER_TOKEN × 0.85، بسقف 74% من num_ctx × OLLAMA_CHARS_PER_TOKEN
+    (نفس منطق PromptBuilder._lite_budget_chars لكن بسقف رد المعرفة).
+    """
+    num_ctx = getattr(ai.engine, "num_ctx", None) or _DEFAULT_LITE_NUM_CTX
+    by_room = (num_ctx - OLLAMA_NUM_PREDICT_KNOWLEDGE) * OLLAMA_CHARS_PER_TOKEN * _LITE_BUDGET_RATIO
+    by_fraction = num_ctx * OLLAMA_CHARS_PER_TOKEN * _LITE_MAX_CTX_FRACTION
+    return int(min(by_room, by_fraction))
+
+
 # ══════════════════════════════════════════════════════════════
 #  الطبقة ب — الطبقة الدلالية
 # ══════════════════════════════════════════════════════════════
@@ -700,9 +770,19 @@ _SEMANTIC_RULES = """أنت محلل بيانات خبير تصف جدولاً �
 6. اعتمد على الإحصاءات والعينات المعطاة فقط ولا تفترض معلومات خارجها. مرادفات حتى 5، بالعربية والإنجليزية معاً عند الإمكان.
 7. role وaggregation المقترحان يجب أن يتسقا مع الإحصاءات (مثلاً عمود نصي فريد بالكامل غالباً id)."""
 
+# 🆕 نسخة lite (≤ 40% من الأصل): إنجليزية، والنصوص الناتجة بالعربية
+_SEMANTIC_RULES_LITE = (
+    'Describe a DB table for a SQL-writing system. JSON only:\n'
+    '{"purpose","granularity","quality_notes":[],"columns":{"<name>":{"description","unit","synonyms":[],'
+    '"role":"id|category|measure|date|text|boolean|constant",'
+    '"aggregation":"SUM|AVG|COUNT|COUNT DISTINCT|MIN|MAX|NONE","warnings":[]}}}\n'
+    'Texts in Arabic. Cover EVERY column by exact name, invent none. SUM: additive amounts; AVG: prices; '
+    'NONE: ids, %, dates, text. Warn on traps (%, nulls). Use only given stats; max 5 synonyms.'
+)
+
 
 @trace_calls
-def _fmt_col_for_ai(cp: dict, send_values: bool) -> str:
+def _fmt_col_for_ai(cp: dict, send_values: bool, lite: bool = False) -> str:
     line = f"- {cp['name']} [{cp.get('dtype')}] role={cp.get('role')} null={cp.get('null_pct')}% distinct={cp.get('distinct')}"
     if cp.get("kind") == "numeric" and cp.get("min") is not None:
         line += f" min={cp['min']} max={cp['max']} mean={cp.get('mean')} median={cp.get('median')} zero%={cp.get('zero_pct')} neg%={cp.get('negative_pct')}"
@@ -711,10 +791,11 @@ def _fmt_col_for_ai(cp: dict, send_values: bool) -> str:
     elif cp.get("kind") == "text" and cp.get("avg_length") is not None:
         line += f" avg_len={cp['avg_length']}"
     if send_values:
+        top_n = _LITE_TOP_VALUES if lite else 10
         if cp.get("top_values"):
-            line += " قيم: " + ", ".join(f"{v['value'][:25]}({v['count']})" for v in cp["top_values"][:10])
+            line += " قيم: " + ", ".join(f"{v['value'][:25]}({v['count']})" for v in cp["top_values"][:top_n])
         elif cp.get("sample_values"):
-            line += " عينة: " + ", ".join(v[:25] for v in cp["sample_values"][:5])
+            line += " عينة: " + ", ".join(v[:25] for v in cp["sample_values"][:min(5, top_n)])
     return line
 
 
@@ -731,16 +812,18 @@ def _sample_rows(db, alias: str, cols: list, n: int = _SAMPLE_ROWS_FOR_AI) -> li
 
 
 @trace_calls
-def _semantic_prompt(db, alias, table, cps, chunk, send_values, known_purpose="") -> str:
-    parts = [f"[RULES]\n{_SEMANTIC_RULES}",
+def _semantic_prompt(db, alias, table, cps, chunk, send_values, known_purpose="", lite: bool = False) -> str:
+    rules = _SEMANTIC_RULES_LITE if lite else _SEMANTIC_RULES
+    parts = [f"[RULES]\n{rules}",
              f"[TABLE]\nالجدول: {alias} — {table.get('rows')} صف، {table.get('cols')} عمود، صفوف مكررة: {table.get('duplicate_rows')}"]
     if table.get("relations"):
         parts[-1] += "\nعلاقات: " + " ; ".join(table["relations"])
     if known_purpose:
         parts[-1] += f"\nغرض الجدول المعروف مسبقاً (لا تعدّله): {known_purpose}"
-    parts.append("[COLUMNS — صِف هذه الأعمدة فقط]\n" + "\n".join(_fmt_col_for_ai(cps[c], send_values) for c in chunk))
+    parts.append("[COLUMNS — صِف هذه الأعمدة فقط]\n" + "\n".join(
+        _fmt_col_for_ai(cps[c], send_values, lite) for c in chunk))
     if send_values:
-        rows = _sample_rows(db, alias, chunk)
+        rows = _sample_rows(db, alias, chunk, _LITE_SAMPLE_ROWS_FOR_AI if lite else _SAMPLE_ROWS_FOR_AI)
         if rows:
             lines = [" | ".join(chunk)] + [" | ".join(_clip(v, 40) for v in r) for r in rows]
             parts.append("[SAMPLE ROWS]\n" + "\n".join(lines))
@@ -780,15 +863,22 @@ def _validate_semantic(obj: dict, cps: dict, chunk: list) -> dict:
 
 @trace_calls
 def _layer_b_table(db, ai, alias, table, cps, send_values, start) -> dict:
-    """استدعاء/استدعاءات AI لوصف جدول (تُقسَّم الأعمدة الكثيرة على دفعات). لا تكتب في DB."""
+    """
+    استدعاء/استدعاءات AI لوصف جدول (تُقسَّم الأعمدة الكثيرة على دفعات). لا تكتب في DB.
+    🆕 lite: دفعات OLLAMA_SEMANTIC_CHUNK_COLUMNS عموداً، وقواعد/prompt مختصرة، وملاحظة
+    جودة لو لم يغطِّ الرد كل أعمدة الدفعة (الرد المقطوع المُصلَح يفقد الأعمدة الأخيرة).
+    """
+    lite = _is_local(ai)
+    chunk_size = OLLAMA_SEMANTIC_CHUNK_COLUMNS if lite else _SEMANTIC_CHUNK_COLUMNS
     order = [c for c in table.get("column_order", list(cps)) if c in cps]
     result = {"purpose": "", "granularity": "", "quality_notes": [], "columns": {}}
     errors = []
-    for i in range(0, max(len(order), 1), _SEMANTIC_CHUNK_COLUMNS):
-        chunk = order[i:i + _SEMANTIC_CHUNK_COLUMNS]
+    for i in range(0, max(len(order), 1), chunk_size):
+        chunk = order[i:i + chunk_size]
         if not chunk:
             break
-        prompt = _semantic_prompt(db, alias, table, cps, chunk, send_values, result["purpose"] if i else "")
+        prompt = _semantic_prompt(db, alias, table, cps, chunk, send_values,
+                                  result["purpose"] if i else "", lite=lite)
         r = _ask_json(ai, prompt, start)
         if not r["ok"]:
             errors.append(r["error"])
@@ -797,6 +887,11 @@ def _layer_b_table(db, ai, alias, table, cps, send_values, start) -> dict:
         if i == 0:
             result.update({k: v[k] for k in ("purpose", "granularity", "quality_notes")})
         result["columns"].update(v["columns"])
+        if lite:
+            missing = [c for c in chunk if c not in v["columns"]]
+            if missing:
+                errors.append(f"{len(missing)} عمود لم يُوصَف في الرد ({', '.join(missing[:3])}"
+                              f"{'...' if len(missing) > 3 else ''})")
     if not result["columns"] and not result["purpose"]:
         return {"ok": False, "alias": alias, "error": f"الجدول '{alias}': " + (errors[0] if errors else "رد AI غير صالح")}
     return {"ok": True, "alias": alias, "result": result, "partial_error": errors[0] if errors else ""}
@@ -883,6 +978,19 @@ _INSIGHT_WRITE_RULES = """أنت محلل بيانات تكتب استنتاجا
 3. لا تستخدم معلومات من خارج النتائج، ولا تجزم بسبب ما (استخدم "يبدو أن" عند الاحتمال).
 4. الحد الأقصى __N__ insight، والأهم أولاً. إن لم تجد شيئاً جديراً بالذكر فأعد قائمة فارغة."""
 
+# 🆕 نسخ lite (≤ 40% من الأصل): إنجليزية، والنصوص الناتجة بالعربية
+_INSIGHT_PLAN_RULES_LITE = (
+    'Write SQL queries revealing patterns. JSON only: {"queries":[{"title":"Arabic title","sql":"SELECT ..."}]}\n'
+    '1-__K__ queries, each a different pattern (concentration, trend by month/year, outliers, comparison). '
+    'SELECT only, DuckDB, exact COLUMN NAMES in double quotes (escape as \\" in JSON), GROUP BY, aliases, no repeats.'
+)
+_INSIGHT_WRITE_RULES_LITE = (
+    'Arabic insights from run queries. JSON only: {"insights":[{"title","text":"1-3 sentences",'
+    '"importance":"high|medium|low","evidence_query_index":0}]}\n'
+    'One query per insight (DATA number). Numbers only from its result or derived. No outside facts. '
+    'Max __N__, best first; [] if none.'
+)
+
 _NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 
@@ -956,26 +1064,88 @@ def _validate_insight(item, results: dict) -> Optional[dict]:
 
 
 @trace_calls
+def _lite_plan_prompt(km, ai, schema: dict, relations: list) -> tuple:
+    """
+    🆕 prompt خطة الـ insights المضغوط لـ Ollama: RULES (lite) ← SCHEMA ← COLUMN NAMES
+    ← DATA CONTEXT ← JSON PLAN: ضمن _lite_budget_chars. الـ schema يُقلَّص بأول
+    OLLAMA_MAX_TABLES جداول (أولوية الأعمدة الرقمية/التاريخية من المعرفة)، ولو
+    تجاوز الميزانية: يُقلَّص سياق المعرفة ثم تُقصّ الأعمدة (12 ← 8 ← 6 لكل جدول).
+    يرجع (prompt, builder) — builder lite يُستخدم أيضاً لإعادة محاولة SQL فاشل.
+    """
+    from ai.prompt_builder import PromptBuilder
+    from ai.lite_context import select_schema, filter_relations
+
+    knowledge_profile = {"semantic": km.get_semantic(), "profile": km.get_profile()}
+    sub = select_schema(schema, "", relations, knowledge_profile)
+    builder = PromptBuilder(
+        schema=sub, relations=filter_relations(relations, sub), ai_rules=None,
+        lite=True, num_ctx=getattr(ai.engine, "num_ctx", None),
+    )
+    rules = _INSIGHT_PLAN_RULES_LITE.replace("__K__", str(OLLAMA_INSIGHT_QUERIES))
+    knowledge = km.build_context("", sub, OLLAMA_KNOWLEDGE_MAX_CHARS, mode="plan", ignore_setting=True)
+
+    def render(sch: dict, kn: str) -> str:
+        parts = [builder._lite_section("RULES", rules),
+                 builder._lite_section("SCHEMA", builder._lite_schema_text(sch)),
+                 builder._lite_section("COLUMN NAMES", builder._lite_names_text(sch))]
+        if kn:
+            parts.append(builder._lite_section("DATA CONTEXT", knowledge_rules() + "\n\n" + kn))
+        parts.append("JSON PLAN:")
+        return "\n\n".join(parts)
+
+    def knowledge_rules() -> str:
+        from ai.prompt_builder import KNOWLEDGE_RULES_LITE
+        return KNOWLEDGE_RULES_LITE
+
+    budget = _lite_budget_chars(ai)
+    cur = sub
+    prompt = render(cur, knowledge)
+    if len(prompt) > budget and knowledge:
+        base = render(cur, "")
+        room = budget - len(base) - len(knowledge_rules()) - 60
+        knowledge = builder._limit_text(knowledge, room) if room >= 300 else ""
+        prompt = render(cur, knowledge)
+    if len(prompt) > budget:
+        for m in _LITE_COLUMN_TRIM_STEPS:
+            cur = builder._lite_trim_schema("", m)
+            prompt = render(cur, knowledge)
+            if len(prompt) <= budget:
+                break
+    if len(prompt) > budget:
+        logger.warning("Lite insight-plan prompt over budget: %d > %d chars", len(prompt), budget)
+    return prompt, builder
+
+
+@trace_calls
 def _layer_c(db, km, ai, start: float) -> dict:
     from ai.prompt_builder import PromptBuilder, SQL_COMMON_CONSTRAINTS
     schema = db.get_schema()
     if not schema:
         return {"ok": False, "error": "لا توجد جداول لتوليد الـ insights"}
     relations = db.get_relations()
-    builder = PromptBuilder(schema=schema, relations=relations, ai_rules=None)
-    ctx = km.build_context("", schema, KNOWLEDGE_CONTEXT_MAX_CHARS, mode="plan", ignore_setting=True)
+    lite = _is_local(ai)
 
-    parts = [builder._section("RULES", _INSIGHT_PLAN_RULES.replace("__K__", str(KNOWLEDGE_INSIGHT_QUERIES))),
-             builder._section("SQL CONSTRAINTS", SQL_COMMON_CONSTRAINTS),
-             builder._section("SCHEMA", builder._build_schema())]
-    if relations:
-        parts.append(builder._section("RELATIONS", builder._build_relations()))
-    parts.extend(builder._knowledge_parts(ctx))
-    parts.append("JSON PLAN:")
-    r = _send_ai(ai, "\n\n".join(parts), start)
+    if lite:
+        max_queries = OLLAMA_INSIGHT_QUERIES
+        prompt, builder = _lite_plan_prompt(km, ai, schema, relations)
+    else:
+        max_queries = KNOWLEDGE_INSIGHT_QUERIES
+        builder = PromptBuilder(schema=schema, relations=relations, ai_rules=None)
+        ctx = km.build_context("", schema, KNOWLEDGE_CONTEXT_MAX_CHARS, mode="plan", ignore_setting=True)
+
+        parts = [builder._section("RULES", _INSIGHT_PLAN_RULES.replace("__K__", str(KNOWLEDGE_INSIGHT_QUERIES))),
+                 builder._section("SQL CONSTRAINTS", SQL_COMMON_CONSTRAINTS),
+                 builder._section("SCHEMA", builder._build_schema())]
+        if relations:
+            parts.append(builder._section("RELATIONS", builder._build_relations()))
+        parts.extend(builder._knowledge_parts(ctx))
+        parts.append("JSON PLAN:")
+        prompt = "\n\n".join(parts)
+
+    r = _send_ai(ai, prompt, start)
     if not r["ok"]:
         return {"ok": False, "error": f"تخطيط الـ insights: {r['error']}"}
-    parsed = ai._parse_story_queries(r["text"], max_queries=KNOWLEDGE_INSIGHT_QUERIES)
+    parsed = ai._parse_story_queries(r["text"], max_queries=max_queries)
     if not parsed["ok"]:
         return {"ok": False, "error": f"تخطيط الـ insights: {parsed['error']}"}
 
@@ -992,19 +1162,12 @@ def _layer_c(db, km, ai, start: float) -> dict:
     if not results:
         return {"ok": False, "error": "فشلت كل استعلامات الـ insights: " + "؛ ".join(failed)[:400]}
 
-    data = []
-    for i, ev in results.items():
-        df = ev["df"]
-        lines = [" | ".join(str(c) for c in df.columns)] + [
-            " | ".join(str(v) for v in row) for row in df.head(_INSIGHT_PROMPT_ROWS).itertuples(index=False)]
-        note = f"\n(تُعرض أول {_INSIGHT_PROMPT_ROWS} صفاً من {len(df)})" if len(df) > _INSIGHT_PROMPT_ROWS else ""
-        data.append(f"-- استعلام {i}: {ev['title']} ({len(df)} صف) --\n" + "\n".join(lines) + note)
-    prompt = "\n\n".join([
-        builder._section("RULES", _INSIGHT_WRITE_RULES.replace("__N__", str(KNOWLEDGE_MAX_INSIGHTS))),
-        builder._section("DATA", "\n\n".join(data)), "JSON:"])
-    w = _ask_json(ai, prompt, start)
+    if lite:
+        w = _write_insights_lite(ai, results, start)
+    else:
+        w = _write_insights_cloud(builder, ai, results, start)
     if not w["ok"]:
-        return {"ok": False, "error": f"كتابة الـ insights: {w['error']}"}
+        return w
 
     raw = w["data"].get("insights")
     valid = [v for v in (_validate_insight(it, results) for it in (raw if isinstance(raw, list) else [])) if v]
@@ -1019,6 +1182,58 @@ def _layer_c(db, km, ai, start: float) -> dict:
         for i, v in enumerate(valid):
             _upsert(conn, "insight", "", "", LAYER_INSIGHT, f"{i:03d}", v, sig, "ai")
     return {"ok": True, "count": len(valid), "failed_queries": failed}
+
+
+@trace_calls
+def _write_insights_cloud(builder, ai, results: dict, start: float) -> dict:
+    """مرحلة كتابة الـ insights للمحركات السحابية (السلوك الأصلي بلا تغيير)."""
+    data = []
+    for i, ev in results.items():
+        df = ev["df"]
+        lines = [" | ".join(str(c) for c in df.columns)] + [
+            " | ".join(str(v) for v in row) for row in df.head(_INSIGHT_PROMPT_ROWS).itertuples(index=False)]
+        note = f"\n(تُعرض أول {_INSIGHT_PROMPT_ROWS} صفاً من {len(df)})" if len(df) > _INSIGHT_PROMPT_ROWS else ""
+        data.append(f"-- استعلام {i}: {ev['title']} ({len(df)} صف) --\n" + "\n".join(lines) + note)
+    prompt = "\n\n".join([
+        builder._section("RULES", _INSIGHT_WRITE_RULES.replace("__N__", str(KNOWLEDGE_MAX_INSIGHTS))),
+        builder._section("DATA", "\n\n".join(data)), "JSON:"])
+    w = _ask_json(ai, prompt, start)
+    if not w["ok"]:
+        return {"ok": False, "error": f"كتابة الـ insights: {w['error']}"}
+    return w
+
+
+@trace_calls
+def _write_insights_lite(ai, results: dict, start: float) -> dict:
+    """
+    🆕 مرحلة كتابة الـ insights لـ Ollama: قواعد مختصرة، وأقسام بلا حدود، وحتى
+    OLLAMA_ANSWER_ROWS صفاً لكل استعلام (تُقلَّص إلى النصف ثم إلى 5 صفوف لو تجاوز
+    الـ prompt الميزانية). التحقق من أرقام الـ insight يبقى على نتيجة الاستعلام كاملة.
+    """
+    rules = _INSIGHT_WRITE_RULES_LITE.replace("__N__", str(KNOWLEDGE_MAX_INSIGHTS))
+
+    def render(rows: int) -> str:
+        data = []
+        for i, ev in results.items():
+            df = ev["df"]
+            lines = [" | ".join(str(c) for c in df.columns)] + [
+                " | ".join(str(v)[:40] for v in row) for row in df.head(rows).itertuples(index=False)]
+            note = f"\n(showing first {rows} of {len(df)} rows)" if len(df) > rows else ""
+            data.append(f"-- query {i}: {ev['title']} ({len(df)} rows) --\n" + "\n".join(lines) + note)
+        return "\n\n".join([f"[RULES]\n{rules}", "[DATA]\n" + "\n\n".join(data), "JSON:"])
+
+    budget = _lite_budget_chars(ai)
+    prompt = render(OLLAMA_ANSWER_ROWS)
+    for rows in (max(5, OLLAMA_ANSWER_ROWS // 2), 5):
+        if len(prompt) <= budget:
+            break
+        prompt = render(rows)
+    if len(prompt) > budget:
+        logger.warning("Lite insight-write prompt over budget: %d > %d chars", len(prompt), budget)
+    w = _ask_json(ai, prompt, start)
+    if not w["ok"]:
+        return {"ok": False, "error": f"كتابة الـ insights: {w['error']}"}
+    return w
 
 
 # ══════════════════════════════════════════════════════════════

@@ -33,6 +33,24 @@ DuckDB القياسية ("العمود") عبر _normalize_identifier_quotes، �
      لتصحيح الاستعلام وإعادة تنفيذه — بدل استهلاك محاولة كاملة من
      محاولات الذكاء الاصطناعي على خطأ يمكن حله فوراً بدون استدعاء AI.
 
+🆕 قواعد الثقة في التصحيح الفعلي (_try_auto_fix_column) — أكثر تحفظاً:
+-------------------------------------------------------------------------
+النسخة السابقة كانت تختار "أول مرشح مقبول" بحد 0.5 أو بأي احتواء نصي،
+وتستبدل الاسم في كل نص الـ SQL بما فيه النصوص الحرفية '...' — فتُفسد
+قيماً مثل 'سليم' في WHERE وتختار عموداً خاطئاً بصمت. الآن:
+  - المرشحون يُقيَّمون كلهم بـ SequenceMatcher (على الأسماء بعد توحيد
+    الإملاء العربي) ويُختار الأعلى نسبة وليس الأول؛ الحد الأدنى 0.8.
+  - لو تعادل أعلى مرشحين بنفس النسبة: لا تصحيح (نتيجة خاطئة بصمت أخطر
+    من فشل واضح يُصلحه الـ AI).
+  - الاحتواء (الاسم الخاطئ جزء من اسم صحيح أو العكس، وطول كل منهما ≥ 3)
+    لا يُقبل إلا حين لا يوجد أي مرشح بنسبة ≥ 0.8، وبشرط أن يطابق
+    مرشحاً واحداً فقط (بلا منافس).
+  - مرشحو DuckDB في الاستعلامات متعددة الجداول تأتي مسبوقة باسم الجدول
+    ("a.العمود"): تُزال البادئة فقط إن كانت اسماً ظاهراً فعلاً في الـ SQL
+    (جدول/alias)، ويُدمج المكرر بعدها.
+  - الاستبدال يتم على أجزاء كود الـ SQL فقط؛ النصوص الحرفية '...' لا تُمس
+    (_STRING_LITERAL_SPLIT)، وبمرور واحد فلا يُعاد فحص النص المُدرَج.
+
 كاش الجداول المحمَّلة (راجع _TABLE_CACHE أدناه):
 ------------------------------------------------------
 خطة QA/Story تُنفِّذ عدة استعلامات متتالية على نفس البيانات، وكان كل
@@ -46,6 +64,15 @@ core.project_db.file_signature (مشتركة مع كاش الإعدادات) —
 الكاش داخل QueryEngine فقط (لا يمر عبر DashboardViews.read_table) لأن
 الـ DataFrames المخزَّنة تُسجَّل في DuckDB قراءةً فقط ولا يعدّلها أحد؛
 المستهلكون الآخرون (مثل knowledge_manager) يقرؤون نسخهم الخاصة.
+
+🆕 get_table(alias, dashboard_id=None, settings=None):
+------------------------------------------------------
+قراءة جدول واحد بنفس الطريقة التي يراه بها QueryEngine تماماً (نفس
+مفتاح الكاش والبصمة وview اللوحة) — لمستهلكي الطبقة الخفيفة لـ Ollama:
+ai/lite_context.py (تأريض القيم) وValueResolver (loader). النتيجة
+DataFrame مشترك مع الكاش: للقراءة فقط، ومن يريد تعديله فليأخذ نسخة
+(.copy()) أولاً. تُرجع None للجدول المفقود/الفارغ أصلاً (كما يتخطاه
+_load_tables)، وDataFrame فارغاً للجدول الذي أفرغه فلتر اللوحة.
 
 فلاتر لوحات المعلومات = طبقة بيانات منفصلة (views):
 ---------------------------------------------------------
@@ -91,15 +118,22 @@ logger = logging.getLogger(__name__)
 # مثال على رسالة DuckDB التي نحللها:
 #   Binder Error: Referenced column "سليم" not found in FROM clause!
 #   Candidate bindings: "السليم", "وزن_المنتج"
+# (في الاستعلامات متعددة الجداول: "a.السليم", "b.السليم"...)
 _MISSING_COL_PATTERN = re.compile(
     r'Referenced column "([^"]+)" not found[^\n]*\n?Candidate bindings:\s*(.+)',
     re.IGNORECASE,
 )
 _MAX_AUTO_FIX_ATTEMPTS = 3
-# حد أدنى للتشابه بين الاسم الخاطئ وأفضل مرشح حتى نثق بالتصحيح التلقائي.
-# هذا ضروري لتفادي استبدال عمود بعمود آخر غير ذي صلة إطلاقاً (نتيجة خاطئة
-# بصمت أخطر بكثير من فشل واضح يُعاد للـ AI ليصححه).
+# (قديم) حد أدنى للتشابه استُخدم في _is_confident_match — لم يعد يستعمله
+# _try_auto_fix_column (راجع _AUTOFIX_MIN_RATIO). أُبقي مع الدالة للتوافق.
 _MIN_SIMILARITY = 0.5
+
+# 🆕 حد التصحيح التلقائي بعد فشل DuckDB: أدنى نسبة SequenceMatcher لقبول مرشح
+_AUTOFIX_MIN_RATIO = 0.8
+# 🆕 اعتبار نسبتين متعادلتين (لا تصحيح عند تعادل أعلى مرشحين)
+_AUTOFIX_TIE_EPS = 1e-9
+# 🆕 أدنى طول لكل من الاسمين حتى تُقبل قاعدة الاحتواء
+_AUTOFIX_CONTAIN_MIN_LEN = 3
 
 # ── التصحيح الاستباقي ────────────────────────────────────────
 # توحيد الإملاء العربي للمقارنة فقط (ه/ة، أ/إ/آ/ا، ى/ي...) — نفس
@@ -140,7 +174,11 @@ def _normalize_identifier_quotes(sql: str) -> tuple[str, bool]:
 
 @trace_calls
 def _is_confident_match(wrong: str, candidate: str) -> bool:
-    """هل نثق بأن candidate هو المقصود الفعلي بدل wrong؟"""
+    """
+    هل نثق بأن candidate هو المقصود الفعلي بدل wrong؟
+    (لم تعد مستخدمة في _try_auto_fix_column — حلّ محلها اختيار أفضل
+    مرشح بقواعد أشد تحفظاً؛ أُبقيت للتوافق مع أي استدعاء خارجي.)
+    """
     if not wrong or not candidate:
         return False
     ratio = SequenceMatcher(None, wrong, candidate).ratio()
@@ -157,6 +195,23 @@ def _is_confident_match(wrong: str, candidate: str) -> bool:
 def _norm_ident(name) -> str:
     """توحيد معرّف للمقارنة: حروف صغيرة + توحيد الإملاء العربي."""
     return str(name).strip().lower().translate(_AR_NORMALIZE)
+
+
+@trace_calls
+def _strip_known_qualifier(name: str, code: str) -> str:
+    """
+    إزالة بادئة الجدول من مرشح DuckDB ("a.السليم" → "السليم") فقط إن كانت
+    البادئة اسماً ظاهراً فعلاً في كود الـ SQL (جدول أو alias). اسم عمود
+    يحتوي نقطة بحكم تسميته ولا علاقة لبادئته بالاستعلام يبقى كما هو.
+    """
+    if "." not in name:
+        return name
+    prefix, _, rest = name.partition(".")
+    if prefix and rest and re.search(
+        r"(?<![\w.])" + re.escape(prefix) + r"(?!\w)", code, re.IGNORECASE
+    ):
+        return rest
+    return name
 
 
 # ══════════════════════════════════════════════════════════════
@@ -235,6 +290,9 @@ class QueryEngine:
 
     الاستخدام ضمن لوحة معلومات (البيانات تُقرأ من views فلاتر اللوحة):
         result = qe.run("SELECT ...", dashboard_id="...")
+
+    قراءة جدول واحد كما يراه المحرك (للقراءة فقط):
+        df = qe.get_table("sales", dashboard_id="...")
     """
 
     @trace_calls
@@ -273,6 +331,41 @@ class QueryEngine:
         return {"ok": True}
 
     # ──────────────────────────────────────────────────────────
+    #  قراءة الجداول عبر الكاش (مشتركة بين _load_tables وget_table)
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def _table_key(self, alias: str, dashboard_id: Optional[str]) -> tuple:
+        """مفتاح الكاش: (مسار project.db, dashboard_id أو "", alias)."""
+        return (str(self.db.db_path), dashboard_id or "", alias)
+
+    @trace_calls
+    def _fetch_table(
+        self,
+        alias: str,
+        dashboard_id: Optional[str],
+        sig: tuple,
+        settings: Optional[dict] = None,
+    ) -> tuple:
+        """
+        جدول واحد: من الكاش لو صالح، وإلا من الـ view/الجدول الأصلي.
+        الإعدادات تُقرأ كسولاً (عند أول فشل كاش فقط) وتُعاد للمستدعي
+        ليمررها لقراءة الجدول التالي بدل قراءتها مجدداً.
+
+        يرجع (df, has_view, hit, settings). لا يخزّن في الكاش — القرار
+        للمستدعي بعد فحص أهلية الجدول (فارغ/مفقود).
+        """
+        entry = _cache_get(self._table_key(alias, dashboard_id), sig)
+        if entry is not None:
+            return entry["df"], entry["has_view"], True, settings
+
+        has_view = bool(dashboard_id) and self.views.has_view(dashboard_id, alias)
+        if settings is None:
+            settings = self.db.get_settings()
+        df = self.views.read_table(alias, dashboard_id, settings=settings)
+        return df, has_view, False, settings
+
+    # ──────────────────────────────────────────────────────────
     #  تحميل الجداول في DuckDB (عبر الكاش)
     # ──────────────────────────────────────────────────────────
 
@@ -306,22 +399,12 @@ class QueryEngine:
         loaded = []
         summary = []
         settings = None   # كسول: لا يُقرأ لو كل الجداول جاءت من الكاش
-        db_key = str(self.db.db_path)
         sig = file_signature(self.db.db_path)
 
         for f in self.db.get_files():
             alias = f["table_alias"]
-            key = (db_key, dashboard_id or "", alias)
 
-            entry = _cache_get(key, sig)
-            if entry is not None:
-                df, has_view, hit = entry["df"], entry["has_view"], True
-            else:
-                has_view = bool(dashboard_id) and self.views.has_view(dashboard_id, alias)
-                if settings is None:
-                    settings = self.db.get_settings()
-                df = self.views.read_table(alias, dashboard_id, settings=settings)
-                hit = False
+            df, has_view, hit, settings = self._fetch_table(alias, dashboard_id, sig, settings)
 
             filtered_empty = df is not None and df.empty and has_view
             if df is None or (df.empty and not filtered_empty):
@@ -329,7 +412,7 @@ class QueryEngine:
                 continue
 
             if not hit:
-                _cache_put(key, sig, df, has_view)
+                _cache_put(self._table_key(alias, dashboard_id), sig, df, has_view)
 
             conn.register(alias, df)
             loaded.append(alias)
@@ -343,6 +426,43 @@ class QueryEngine:
         if summary and not all(", cache" in s for s in summary):
             logger.debug("Tables ready in DuckDB: %s", ", ".join(summary))
         return loaded
+
+    # ──────────────────────────────────────────────────────────
+    #  🆕 قراءة جدول واحد كما يراه المحرك (للطبقة الخفيفة / الـ Resolver)
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def get_table(
+        self,
+        alias: str,
+        dashboard_id: Optional[str] = None,
+        settings: Optional[dict] = None,
+    ):
+        """
+        جدول واحد بنفس منطق _load_tables بالضبط: نفس مفتاح الكاش والبصمة
+        وview اللوحة (لو dashboard_id وله view)، فيرى المستهلك البيانات
+        نفسها التي سيراها الـ SQL عند التنفيذ.
+
+        ⚠️ الـ DataFrame المُعاد مشترك مع الكاش — للقراءة فقط. لا تعدّله؛
+        استخدم .copy() أولاً إن لزم.
+
+        يرجع:
+          - DataFrame: الجدول (فارغاً لو أفرغه فلتر اللوحة).
+          - None: الجدول مفقود أو فارغ أصلاً (يتخطاه _load_tables أيضاً).
+        alias يجب أن يكون جدول مشروع فعلياً (الاسم غير المعروف يُسجَّل
+        خطأ قراءة في get_clean_data) — المستدعون يفلترون الأسماء قبلها.
+        settings (اختياري): لقطة إعدادات جاهزة (تفادي قراءتها عند الفشل).
+        """
+        sig = file_signature(self.db.db_path)
+        df, has_view, hit, _ = self._fetch_table(alias, dashboard_id, sig, settings)
+
+        filtered_empty = df is not None and df.empty and has_view
+        if df is None or (df.empty and not filtered_empty):
+            return None
+
+        if not hit:
+            _cache_put(self._table_key(alias, dashboard_id), sig, df, has_view)
+        return df
 
     # ──────────────────────────────────────────────────────────
     #  تصحيح استباقي لأسماء الأعمدة (قبل التنفيذ الأول)
@@ -428,44 +548,93 @@ class QueryEngine:
         """
         يحاول استخراج اسم العمود الخاطئ وأفضل بديل من رسالة الخطأ،
         ويرجع (sql_مُصحح, الاسم_الخاطئ, الاسم_الصحيح) أو None لو تعذر.
+
+        قواعد الاختيار (راجع توثيق الوحدة):
+          ١) كل المرشحين يُقيَّمون بـ SequenceMatcher (بعد توحيد الإملاء
+             العربي) ويُختار الأعلى نسبة بحد أدنى _AUTOFIX_MIN_RATIO؛
+             تعادل أعلى مرشحين → لا تصحيح.
+          ٢) لو لا مرشح بنسبة كافية: قاعدة الاحتواء (طول كل اسم ≥ 3) تُقبل
+             فقط إن طابقت مرشحاً واحداً بلا منافس.
+        الاستبدال على أجزاء الكود فقط — النصوص الحرفية '...' لا تُمس.
         """
         match = _MISSING_COL_PATTERN.search(error_msg)
         if not match:
             return None
 
         wrong_name = match.group(1).strip()
-        candidates_raw = match.group(2)
-        candidate_names = re.findall(r'"([^"]+)"', candidates_raw)
-        if not candidate_names:
+        raw_names = re.findall(r'"([^"]+)"', match.group(2))
+        if not wrong_name or not raw_names:
             return None
 
-        # نختار أول مرشح نثق فيه فعلياً (وليس أول مرشح ذكرته DuckDB
-        # بلا قيد) لتفادي استبدال خاطئ يُنتج نتيجة صحيحة الشكل لكنها
-        # خاطئة المعنى بصمت.
-        best = next((c for c in candidate_names if _is_confident_match(wrong_name, c)), None)
-        if best is None or best == wrong_name:
+        # أجزاء الـ SQL: الزوجية كود، والفردية نصوص حرفية لا تُمس
+        parts = _STRING_LITERAL_SPLIT.split(sql)
+        code = "".join(parts[0::2])
+
+        # مرشحو الاستعلامات متعددة الجداول يأتون مسبوقين باسم الجدول ("a.العمود")
+        candidates: list[str] = []
+        for name in raw_names:
+            name = _strip_known_qualifier(name, code)
+            if name and name not in candidates:
+                candidates.append(name)
+        if not candidates:
+            return None
+        if wrong_name in candidates:
+            # الاسم "الخاطئ" ظاهر بين المرشحين نفسه: ليس خطأ اسم بسيطاً — لا نخمّن
+            return None
+
+        wrong_norm = _norm_ident(wrong_name)
+        scored = [
+            (SequenceMatcher(None, wrong_norm, _norm_ident(c)).ratio(), c)
+            for c in candidates
+        ]
+
+        strong = sorted(
+            (s for s in scored if s[0] >= _AUTOFIX_MIN_RATIO), key=lambda s: -s[0]
+        )
+        if strong:
+            if len(strong) > 1 and abs(strong[0][0] - strong[1][0]) < _AUTOFIX_TIE_EPS:
+                logger.info(
+                    "Auto-fix skipped for '%s': tie between '%s' and '%s'",
+                    wrong_name, strong[0][1], strong[1][1],
+                )
+                return None
+            best = strong[0][1]
+        else:
+            contained = [
+                c for c in candidates
+                if min(len(wrong_norm), len(_norm_ident(c))) >= _AUTOFIX_CONTAIN_MIN_LEN
+                and (wrong_norm in _norm_ident(c) or _norm_ident(c) in wrong_norm)
+            ]
+            if len(contained) != 1:
+                return None
+            best = contained[0]
+
+        if best == wrong_name:
             return None
 
         # الاسم الخاطئ قد يرد في الـ SQL بين علامتي اقتباس ("تاريخ")
         # أو بدونهما إطلاقاً (تاريخ) — النماذج المحلية كثيراً ما تكتب
-        # أسماء الأعمدة العربية بدون تقويسها. نتعامل مع الحالتين معاً،
-        # ونستبدل كل الحالات الفعلية الموجودة في هذا الاستعلام تحديداً.
-        quoted_pattern   = re.compile(r'"' + re.escape(wrong_name) + r'"')
-        unquoted_pattern = re.compile(r'(?<!["\w])' + re.escape(wrong_name) + r'(?!["\w])')
+        # أسماء الأعمدة العربية بدون تقويسها. نتعامل مع الحالتين معاً في
+        # مرور واحد (alternation) على أجزاء الكود فقط، فلا يُعاد فحص النص
+        # المُدرَج ولا تُمس النصوص الحرفية '...'.
+        pattern = re.compile(
+            r'"' + re.escape(wrong_name) + r'"'
+            r'|(?<!["\w])' + re.escape(wrong_name) + r'(?!["\w])'
+        )
+        replacement = '"' + best.replace('"', '""') + '"'
 
-        fixed_sql = sql
         replaced = False
-        if quoted_pattern.search(fixed_sql):
-            fixed_sql = quoted_pattern.sub(f'"{best}"', fixed_sql)
-            replaced = True
-        if unquoted_pattern.search(fixed_sql):
-            fixed_sql = unquoted_pattern.sub(f'"{best}"', fixed_sql)
-            replaced = True
+        new_parts = list(parts)
+        for i in range(0, len(parts), 2):
+            new_seg, count = pattern.subn(lambda _m: replacement, parts[i])
+            if count:
+                new_parts[i] = new_seg
+                replaced = True
 
         if not replaced:
             return None
 
-        return fixed_sql, wrong_name, best
+        return "".join(new_parts), wrong_name, best
 
     # ──────────────────────────────────────────────────────────
     #  تنفيذ الاستعلام

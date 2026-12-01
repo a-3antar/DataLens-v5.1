@@ -7,13 +7,30 @@ ai/ollama.py
 - num_ctx يحدد نافذة السياق التي يخصصها Ollama للنموذج.
 - num_predict يحدد الحد الأقصى لطول المخرجات.
 - لا يمكن معرفة عدد Tokens للـ prompt بدقة قبل الإرسال دون tokenizer مطابق
-  للنموذج؛ لذلك نسجل prompt_eval_count الذي يعيده Ollama بعد التنفيذ.
+  للنموذج؛ لذلك نقدّرها بـ OLLAMA_CHARS_PER_TOKEN (محافظ للعربية) ونسجل
+  prompt_eval_count الذي يعيده Ollama بعد التنفيذ.
 
 🆕 send() يدعم max_output_tokens وjson_mode (راجع ai/base_engine.py):
 - max_output_tokens يتجاوز اختيار num_predict التلقائي (الذي يعتمد على
   تخمين نوع المهمة من نص الـ prompt) لهذا الاستدعاء فقط.
 - json_mode يرسل format="json" فيقيّد Ollama التوليد بـ JSON صالح — وهو
   أنفع ما يكون للنماذج الصغيرة التي تخلط النص بالـ JSON في خطة الاستعلامات.
+  (لا JSON Schema في format عمداً — "json" فقط.)
+
+🆕 ثلاث حمايات ضد هلوسة النماذج الصغيرة (تخص Ollama وحده):
+-------------------------------------------------------------
+١) seed ثابت (config.OLLAMA_SEED) في options: مع حرارة 0.0 يعطي نفس الـ
+   prompt نفس الناتج في كل مرة (قابلية إعادة الإنتاج).
+٢) سقف num_predict ديناميكي: Ollama يقتطع بداية الـ prompt (حيث القواعد)
+   عندما يتجاوز prompt + num_predict نافذة السياق. لذلك:
+       num_predict = max(128, min(المطلوب,
+                                  num_ctx - len(prompt)/OLLAMA_CHARS_PER_TOKEN - 128))
+   أي لا نحجز للرد أكثر مما تتسع له النافذة بعد الـ prompt (هامش أمان 128
+   توكن)، وبحد أدنى 128 حتى لا يُقطع الرد كلياً.
+٣) تحذير الاقتطاع: لو أعاد Ollama prompt_eval_count >= 95% من num_ctx
+   يُسجَّل WARNING بأن الـ prompt اقتُطع غالباً (القواعد قد ضاعت). ملاحظة:
+   Ollama يعيد استخدام الـ KV cache لبداية مطابقة لطلب سابق فيُبلِّغ أحياناً
+   عدداً أقل من الحقيقي — فغياب التحذير لا يضمن عدم الاقتطاع تماماً.
 """
 
 from core.logger_config import trace_calls
@@ -24,9 +41,19 @@ from typing import Optional
 import httpx
 
 from ai.base_engine import BaseEngine
-from config import OLLAMA_DEFAULT_URL, OLLAMA_TIMEOUT_SECONDS
+from config import (
+    OLLAMA_DEFAULT_URL, OLLAMA_TIMEOUT_SECONDS,
+    OLLAMA_SEED, OLLAMA_CHARS_PER_TOKEN,
+)
 
 logger = logging.getLogger(__name__)
+
+# هامش أمان (توكنات) يُترك بين نهاية الـ prompt وسقف الرد عند حساب num_predict
+_NUM_PREDICT_SAFETY_TOKENS = 128
+# أدنى num_predict مسموح (حتى لو ضاقت النافذة)
+_NUM_PREDICT_FLOOR = 128
+# نسبة من num_ctx يُعدّ عندها الـ prompt مقتطعاً غالباً
+_TRUNCATION_WARN_RATIO = 0.95
 
 
 class OllamaEngine(BaseEngine):
@@ -100,6 +127,26 @@ class OllamaEngine(BaseEngine):
         return self.num_predict_default
 
     @trace_calls
+    def _estimate_prompt_tokens(self, prompt: str) -> int:
+        """تقدير محافظ لعدد توكنات الـ prompt (بلا tokenizer): أحرف / OLLAMA_CHARS_PER_TOKEN."""
+        return int(len(prompt) / OLLAMA_CHARS_PER_TOKEN)
+
+    @trace_calls
+    def _cap_num_predict(self, requested: int, prompt: str) -> int:
+        """
+        سقف الرد بحيث لا يتجاوز prompt + الرد نافذة السياق:
+            max(128, min(requested, num_ctx - تقدير_توكنات_prompt - 128))
+        """
+        room = self.num_ctx - self._estimate_prompt_tokens(prompt) - _NUM_PREDICT_SAFETY_TOKENS
+        capped = max(_NUM_PREDICT_FLOOR, min(int(requested), int(room)))
+        if capped < int(requested):
+            logger.info(
+                "Ollama num_predict capped: requested=%d -> %d (num_ctx=%d, prompt_est_tokens=%d)",
+                int(requested), capped, self.num_ctx, self._estimate_prompt_tokens(prompt),
+            )
+        return capped
+
+    @trace_calls
     def send(
         self,
         prompt: str,
@@ -122,7 +169,8 @@ class OllamaEngine(BaseEngine):
             pool=min(15, effective_timeout),
         )
 
-        num_predict = int(max_output_tokens) if max_output_tokens else self._num_predict_for_prompt(prompt)
+        requested = int(max_output_tokens) if max_output_tokens else self._num_predict_for_prompt(prompt)
+        num_predict = self._cap_num_predict(requested, prompt)
         payload = {
             "model": self.model,
             "prompt": prompt,
@@ -132,14 +180,17 @@ class OllamaEngine(BaseEngine):
                 "temperature": max(0.0, min(1.0, float(temperature))),
                 "num_ctx": self.num_ctx,
                 "num_predict": num_predict,
+                "seed": OLLAMA_SEED,
             },
         }
         if json_mode:
             payload["format"] = "json"
 
         logger.info(
-            "Ollama request: model=%s num_ctx=%d num_predict=%d prompt_chars=%d json=%s",
-            self.model, self.num_ctx, num_predict, len(prompt), json_mode,
+            "Ollama request: model=%s num_ctx=%d num_predict=%d prompt_chars=%d "
+            "prompt_est_tokens=%d json=%s",
+            self.model, self.num_ctx, num_predict, len(prompt),
+            self._estimate_prompt_tokens(prompt), json_mode,
         )
 
         try:
@@ -172,6 +223,17 @@ class OllamaEngine(BaseEngine):
                 len(text),
                 duration_s,
             )
+
+            # الـ prompt ملأ النافذة تقريباً → Ollama اقتطع بدايته (القواعد) غالباً
+            if (
+                isinstance(prompt_eval_count, int)
+                and prompt_eval_count >= _TRUNCATION_WARN_RATIO * self.num_ctx
+            ):
+                logger.warning(
+                    "Ollama prompt likely truncated: prompt_tokens=%d >= %d%% of num_ctx=%d "
+                    "(model=%s) — the start of the prompt (rules) may have been dropped",
+                    prompt_eval_count, int(_TRUNCATION_WARN_RATIO * 100), self.num_ctx, self.model,
+                )
             return {"ok": True, "text": text}
 
         except httpx.ConnectError:

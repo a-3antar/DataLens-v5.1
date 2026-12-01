@@ -78,29 +78,75 @@ Story Telling (خطة استعلامات ثم كتابة). الإجابة تُك
   ذكر السؤال الجديد كياناً مختلفاً (عميل/منتج آخر) فلا يُورَّث فلتر الكيان
   السابق.
 
-🆕 وضع Ollama الخفيف (lite=True):
------------------------------------
-النماذج المحلية لها نافذة سياق صغيرة (num_ctx ≈ 4096-6144 توكن) وتتجاهل
-بداية الـ prompt إذا تجاوزته، لذا PromptBuilder(lite=True) يبني نسخاً أخف
-من كل prompts سؤال وجواب (خطة / إجابة / ملخص): قواعد إنجليزية مختصرة
-(العربية تستهلك توكنات أكثر بكثير) مع إلزام صريح بأن تكون الإجابة
-والملخص وعناوين الاستعلامات بالعربية، بلا STYLE EXAMPLE، وبسياق معرفة
-وسجل وصفوف بيانات أقل (_QA_LITE_*). لا يتغير شيء للمحركات السحابية
-(lite=False افتراضياً) — يُفعَّل من ai/ai_manager.py عندما يكون المحرك
-OllamaEngine.
+🆕 وضع Ollama الخفيف (lite=True) — إعادة تصميم كاملة:
+-------------------------------------------------------
+lite = المحرك OllamaEngine. النماذج المحلية لها نافذة سياق صغيرة
+(num_ctx≈4096) وتقتطع بداية الـ prompt (حيث القواعد) إذا تجاوزته، فتهلوس
+(أعمدة خطأ، فلاتر على قيم غير موجودة). لذلك كل prompts مسار lite
+(ask/build، خطة Story، سرد Story، خطة QA، إجابة QA، ملخص QA، إعادة
+المحاولة) تُبنى بقواعد إنجليزية قصيرة (المخرجات بالعربية) وبـ:
+
+  ترتيب أقسام prompts SQL والخطة:
+    RULES ← SCHEMA ← COLUMN NAMES ← [DATA CONTEXT] ← VALUES ← HINTS
+    ← EXAMPLE ← SUMMARY ← PREVIOUS QUESTIONS ← QUESTION ← REMINDER
+  - SCHEMA: الجداول/الأعمدة المقلَّصة التي يمرّرها المستدعي (ai/lite_context.
+    select_schema) مع علاقاتها؛ بلا SAMPLE DATA.
+  - COLUMN NAMES: قائمة بيضاء بأسماء الأعمدة مقتبسة (PROMPT_COLUMN_WHITELIST).
+  - VALUES: القيم الفعلية المؤسَّسة من السؤال (lite_context.ground_values)
+    تُمرَّر عبر grounded في المُنشئ.
+  - HINTS: lite_context.question_hints. EXAMPLE: lite_context.build_example
+    (PROMPT_FEWSHOT_ENABLED؛ في الخطة يُلفّ كخطة JSON بهروب صحيح للاقتباس).
+  - REMINDER: 3 أسطر (PROMPT_RULES_REMINDER) آخر الـ prompt.
+  - DATA CONTEXT (المعرفة) بحد OLLAMA_KNOWLEDGE_MAX_CHARS، موضعه بعد
+    COLUMN NAMES (الترتيب المحدد لا يذكره؛ وُضع هنا لأن القيم والسؤال
+    يجب أن يبقيا أقرب ما يمكن لنهاية الـ prompt).
+  - لا حدود "─" بين الأقسام في lite ([TITLE] ثم المحتوى مباشرة): الحرف
+    المربّع يستهلك توكنات كثيرة بلا فائدة.
+
+  ميزانية الأحرف: (num_ctx - num_predict المرحلة) × OLLAMA_CHARS_PER_TOKEN
+  × 0.85، مع سقف إضافي 74% من num_ctx×OLLAMA_CHARS_PER_TOKEN (لأن الصيغة
+  وحدها تعطي ≈79% لمرحلة SQL، ومعيار القبول < 75%). عند التجاوز يُسقط
+  بالترتيب: EXAMPLE ← HINTS ← SUMMARY ← PREVIOUS ← أعمدة إضافية (قص تدريجي
+  إلى 12 ثم 8 ثم 6 أعمدة لكل جدول مع إبقاء أعمدة VALUES ومفاتيح الربط) ←
+  وكملاذ أخير تقليص/إسقاط سياق المعرفة. لا يُسقط أبداً RULES وSCHEMA الأساسي
+  وVALUES وQUESTION وREMINDER؛ لو بقي الـ prompt فوق الميزانية يُسجَّل
+  WARNING ويُرسَل كما هو.
+  مرحلتا الإجابة والسرد: يُسقط المعرفة ← الأسئلة السابقة ← الملخص، ثم
+  تُقلَّص صفوف كل مجموعة بيانات (حتى 5 صفوف كحد أدنى).
+
+  الذاكرة في lite: أسئلة المستخدم فقط بلا أجوبة (آخر OLLAMA_HISTORY_QUESTIONS،
+  كل سؤال مقتطع إلى OLLAMA_HISTORY_QUESTION_CHARS) + الملخص التراكمي.
+  الإجابة: OLLAMA_ANSWER_ROWS صفاً لكل مجموعة + قسم [FACTS] محسوب بـ pandas
+  على كل الصفوف (QA_FACTS_ENABLED). السرد: OLLAMA_STORY_ROWS صفاً.
+
+  المُنشئ يقبل num_ctx (لحساب الميزانية؛ الافتراضي 4096) وgrounded
+  ({table: {column: [قيم]}}). لا تغيير في أي سلوك لـ lite=False.
 """
 
 
 from core.logger_config import trace_calls
 
 import re
+import json
 import math
 import logging
 from typing import Optional
 
+import pandas as pd
+
 from config import (
     SAMPLE_ROWS, STORY_MAX_QUERIES, QA_MAX_QUERIES, QA_ANSWER_LENGTHS,
     QA_SUMMARY_MAX_CHARS,
+    OLLAMA_CHARS_PER_TOKEN, OLLAMA_NUM_PREDICT_SQL, OLLAMA_NUM_PREDICT_PLAN,
+    OLLAMA_NUM_PREDICT_ANSWER, OLLAMA_NUM_PREDICT_SUMMARY,
+    OLLAMA_QA_MAX_QUERIES, OLLAMA_STORY_MAX_QUERIES, OLLAMA_STORY_ROWS,
+    OLLAMA_ANSWER_ROWS, OLLAMA_HISTORY_QUESTIONS, OLLAMA_HISTORY_QUESTION_CHARS,
+    OLLAMA_SUMMARY_MAX_CHARS, OLLAMA_KNOWLEDGE_MAX_CHARS,
+    PROMPT_COLUMN_WHITELIST, PROMPT_FEWSHOT_ENABLED, PROMPT_RULES_REMINDER,
+    QA_FACTS_ENABLED,
+)
+from ai.lite_context import (
+    select_schema, filter_relations, question_hints, build_example,
 )
 
 logger = logging.getLogger(__name__)
@@ -126,13 +172,36 @@ _QA_PLAN_KNOWLEDGE_MAX_CHARS = 3500
 # أقصى طول لما يُؤخذ من جواب سابق في السجل المضغوط (أول سطر فقط)
 _QA_COMPACT_ANSWER_CHARS = 150
 
-# ── وضع Ollama الخفيف (lite=True) ──
-_QA_LITE_KNOWLEDGE_MAX_CHARS = 1800
-_QA_LITE_SUMMARY_MAX_CHARS = 1200
-_QA_DATA_MAX_ROWS_LITE = 60
-
 # أقصى طول لجواب يُضمَّن في prompt تحديث الملخص (الجواب الأحدث فقط)
 _QA_SUMMARY_ANSWER_MAX_CHARS = 10000
+
+# ── وضع Ollama الخفيف (lite=True) ──
+# نافذة السياق الافتراضية لو لم يمرّر المستدعي num_ctx (نفس افتراضي OllamaEngine)
+_DEFAULT_LITE_NUM_CTX = 4096
+# نسبة الأمان من (نافذة السياق − سقف الرد) المسموح ملؤها بالـ prompt
+_LITE_BUDGET_RATIO = 0.85
+# سقف إضافي: لا يتجاوز تقدير توكنات الـ prompt هذه النسبة من num_ctx (معيار القبول < 75%)
+_LITE_MAX_CTX_FRACTION = 0.74
+# أقصى طول لخلية نصية في جداول DATA
+_LITE_CELL_MAX_CHARS = 40
+# أقصى طول لقواعد المستخدم المخصصة (ai_rules) المضافة لقواعد lite
+_LITE_USER_RULES_MAX_CHARS = 300
+# تلخيص الذاكرة في lite: حدود المدخلات
+_LITE_SUMMARY_ANSWER_MAX_CHARS = 1200
+_LITE_SUMMARY_OLD_MAX_CHARS = 800
+_LITE_SUMMARY_QUESTION_MAX_CHARS = 400
+# أقصى طول لرسالة الخطأ في prompt إعادة المحاولة القصير
+_LITE_RETRY_ERROR_MAX_CHARS = 400
+# قص تدريجي للأعمدة (لكل جدول) عند تجاوز الميزانية
+_LITE_COLUMN_TRIM_STEPS = (12, 8, 6)
+# أدنى عدد صفوف لكل مجموعة بيانات عند تقليص الصفوف لضيق الميزانية
+_LITE_ROWS_MIN = 5
+
+# قسم [FACTS]: أقصى أعمدة رقمية يُحسب مجموعها، وأعمدة لا يُحسب مجموعها (معرّفات/أجزاء تاريخ)
+_FACTS_MAX_SUM_COLUMNS = 6
+_FACTS_SKIP_SUM_RE = re.compile(
+    r"(^|_)(id|code|no|num|key|uuid|year|month|day|quarter|week)$|^(id|code)(_|$)"
+    r"|كود|معرف|رقم|سنه|سنة|شهر|يوم|ربع|اسبوع|أسبوع", re.I)
 
 # ── System Prompt الثابت ──────────────────────────────────────
 DEFAULT_AI_RULES = """أنت محلل بيانات محترف ومهمتك إنتاج استعلام SQL صحيح قابل للتنفيذ على DuckDB.
@@ -165,10 +234,12 @@ KNOWLEDGE_RULES = (
 )
 
 # ── نسخ إنجليزية مختصرة للوضع الخفيف (Ollama) ─────────────────
-# ── نسخ إنجليزية مختصرة للوضع الخفيف (Ollama) ─────────────────
+# قيود SQL لمسار lite (تُضمَّن داخل قسم RULES) — المخرجات تبقى بالعربية حيث يلزم.
 SQL_CONSTRAINTS_LITE = """- Read-only: one single SELECT (or WITH ... SELECT). No data changes. No multiple statements.
-- Use table and column names exactly as written in SCHEMA. Never invent any.
+- Use table and column names exactly as written in SCHEMA / COLUMN NAMES. Never invent any.
 - Quote Arabic or spaced column names with double quotes ("col"); text values with single quotes. NEVER use backticks (`).
+- Filter on a text value only if it appears in VALUES or in the question; copy it exactly as written in VALUES.
+- Use GROUP BY with SUM/AVG/COUNT for totals, averages and counts; give every aggregate an alias (AS).
 - No LIMIT unless the user asks for a specific number of rows.
 - Tables may already be filtered externally: do not re-apply that. Add WHERE only for conditions the user stated."""
 
@@ -178,6 +249,32 @@ KNOWLEDGE_RULES_LITE = (
     "Use names and values exactly as written."
 )
 
+_LITE_SQL_INTRO = (
+    "You write ONE DuckDB SQL query that answers the user's question.\n"
+    "Output ONLY the SQL (SELECT or WITH ... SELECT): no explanation, no markdown, no comments."
+)
+
+# تلميح شكل النتيجة لمسار lite (يُضاف لقسم RULES لأن نوع الخلية يحدد أعمدة الناتج)
+_LITE_RESULT_HINTS = {
+    "chart": "RESULT: shown as a chart → one text column (X) first, then one or two numeric columns (Y).",
+    "table": "RESULT: shown as a table → return all needed columns with clear aliases, sorted logically.",
+    "gauge": "RESULT: shown as a gauge → exactly ONE row with columns current_value, min_value, max_value.",
+    "kpi": "RESULT: shown as a KPI card → exactly ONE row with columns actual_value, target_value.",
+    "story": "RESULT: used for a written analysis → return detailed data (not a single number unless asked).",
+}
+
+_LITE_SQL_REMINDER = (
+    "1. Copy column names exactly as written in COLUMN NAMES.\n"
+    "2. Filter only on values that appear in VALUES or in the question.\n"
+    "3. Output ONE SELECT query and nothing else."
+)
+_LITE_PLAN_REMINDER = (
+    "1. Copy column names exactly as written in COLUMN NAMES.\n"
+    "2. Filter only on values that appear in VALUES or in the question.\n"
+    "3. Output the JSON plan only (escape double quotes inside \"sql\" as \\\")."
+)
+
+
 class PromptBuilder:
     """
     بناء الـ Prompt الكامل للـ AI.
@@ -186,6 +283,10 @@ class PromptBuilder:
         pb = PromptBuilder(schema, relations, ai_rules)
         prompt = pb.build("ما إجمالي المبيعات لكل منطقة؟", result_type="chart")
         error_prompt = pb.build_error_retry(prompt, bad_sql, error_msg)
+
+    وضع Ollama الخفيف:
+        pb = PromptBuilder(sub_schema, sub_relations, ai_rules, lite=True,
+                           num_ctx=engine.num_ctx, grounded=grounded_values)
     """
 
     @trace_calls
@@ -195,18 +296,24 @@ class PromptBuilder:
         relations: list,
         ai_rules : str = DEFAULT_AI_RULES,
         lite     : bool = False,
+        num_ctx  : Optional[int] = None,
+        grounded : Optional[dict] = None,
     ):
         """
-        schema    : من db.get_schema() — {alias: {columns, sample}}
+        schema    : من db.get_schema() — {alias: {columns, sample}} (في lite: الـ
+                    schema المقلَّص من ai/lite_context.select_schema)
         relations : من db.get_relations() — [{from_table, from_col, to_table, to_col}]
         ai_rules  : system prompt مخصص أو الافتراضي
-        lite      : وضع خفيف لمحركات النماذج المحلية (Ollama) — يؤثر فقط على
-                    prompts سؤال وجواب (خطة/إجابة/ملخص)، راجع توثيق الوحدة.
+        lite      : وضع خفيف لمحركات النماذج المحلية (Ollama) — راجع توثيق الوحدة.
+        num_ctx   : (lite) نافذة سياق النموذج لحساب ميزانية الأحرف (الافتراضي 4096).
+        grounded  : (lite) {table: {column: [قيم فعلية]}} من lite_context.ground_values.
         """
         self.schema    = schema
         self.relations = relations
         self.ai_rules  = ai_rules or DEFAULT_AI_RULES
         self.lite      = lite
+        self.num_ctx   = max(2048, int(num_ctx)) if num_ctx else _DEFAULT_LITE_NUM_CTX
+        self.grounded  = grounded or {}
 
     # ──────────────────────────────────────────────────────────
     #  بناء الـ Prompt الأساسي
@@ -230,6 +337,13 @@ class PromptBuilder:
         البيانات إلى الذكاء الاصطناعي، فلا يراها في الـ prompt ولا يكتبها
         في الـ SQL.
         """
+        if self.lite:
+            return self._lite_assemble(
+                question, stage="sql", rules=self._lite_sql_rules(result_type),
+                cue="SQL QUERY:", reminder=_LITE_SQL_REMINDER,
+                knowledge_context=knowledge_context,
+            )
+
         parts = []
 
         # 1. AI Rules
@@ -275,11 +389,26 @@ class PromptBuilder:
         original_prompt: str,
         failed_sql     : str,
         error_message  : str,
+        question       : Optional[str] = None,
+        kind           : str = "sql",
     ) -> str:
         """
         بناء Prompt خاص لتصحيح SQL فشل.
         يحتوي على الـ prompt الأصلي + الـ SQL الخاطئ + رسالة الخطأ.
+
+        🆕 question/kind (يُستعملان في lite فقط؛ المسار السحابي لا يتأثر):
+          - lite + kind="sql" + question: prompt قصير جديد (قواعد + أعمدة الجداول
+            المستخدمة في الـ SQL الخاطئ فقط + السؤال + SQL الخاطئ + الخطأ) بدل
+            الـ prompt الأصلي + ERROR CONTEXT الذي يتضخم عند كل محاولة.
+          - lite + kind="plan": الـ prompt الأصلي (ضمن الميزانية أصلاً) + ملاحظة خطأ
+            إنجليزية قصيرة (الناتج غير الصالح مقتطع).
+          - lite بدون question: السلوك القديم (الأصلي + ERROR CONTEXT).
         """
+        if self.lite and kind == "plan":
+            return self._lite_plan_retry(original_prompt, failed_sql, error_message)
+        if self.lite and question:
+            return self._lite_sql_retry(question, failed_sql, error_message)
+
         error_context = f"""الـ SQL التالي أنتج خطأ:
 
 ```sql
@@ -552,6 +681,13 @@ class PromptBuilder:
 
         لا فلاتر هنا عمداً — فلاتر اللوحة تُطبَّق في طبقة البيانات.
         """
+        if self.lite:
+            return self._lite_assemble(
+                question, stage="plan", rules=self._lite_plan_rules("story"),
+                cue="JSON PLAN:", reminder=_LITE_PLAN_REMINDER,
+                knowledge_context=knowledge_context,
+            )
+
         parts = [
             self._section("RULES", self._story_plan_rules()),
             self._section("SQL CONSTRAINTS", SQL_COMMON_CONSTRAINTS),
@@ -605,7 +741,13 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         {"title": "...", "df": DataFrame} بدل DataFrame واحد — كل
         مجموعة بيانات تُعرض تحت عنوانها الخاص ضمن قسم DATA، ليبني AI
         سرداً واحداً متكاملاً يربط بينها.
+
+        lite: OLLAMA_STORY_ROWS صفاً كحد أقصى لكل مجموعة (min مع max_rows)
+        وقواعد مختصرة، ضمن ميزانية الأحرف.
         """
+        if self.lite:
+            return self._lite_story_multi(question, datasets, max_rows, knowledge_context)
+
         rules = self._story_writing_rules() + (
             "\n11. لا تذكر عناوين مجموعات البيانات كما هي حرفياً (مثل '### بيانات المبيعات') "
             "كعناوين فرعية للتحليل — استخدم عناوين تحليلية (نظرة عامة، أبرز الملاحظات...) "
@@ -697,7 +839,7 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
 
     @staticmethod
     @trace_calls
-    def _format_qa_history(history: Optional[list], compact: bool = False) -> str:
+    def _format_qa_history(history: Optional[list], compact: bool = False, lite: bool = False) -> str:
         """
         صياغة آخر أسئلة/أجوبة الجلسة كسياق. كل عنصر:
         {"question": "...", "answer": "..."} — تُحذف جداول Markdown من
@@ -706,10 +848,27 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         التراكمي. تُستخدم هذه الدالة في مرحلتي الخطة والإجابة معاً.
 
         compact=True: السؤال كاملاً + أول سطر من الجواب فقط (_compact_answer)
-        — للخطة (لا تحتاج تفاصيل الأجوبة) ولوضع Ollama الخفيف.
+        — للخطة (لا تحتاج تفاصيل الأجوبة).
+
+        🆕 lite=True (Ollama): أسئلة المستخدم فقط بلا أي جواب — آخر
+        OLLAMA_HISTORY_QUESTIONS سؤالاً، كل سؤال مقتطع إلى
+        OLLAMA_HISTORY_QUESTION_CHARS حرفاً. الأجوبة السابقة تستهلك نافذة
+        السياق الصغيرة وتنقل صياغتها؛ الملخص التراكمي يغطي ما سبق.
         """
         if not history:
             return ""
+        if lite:
+            if OLLAMA_HISTORY_QUESTIONS <= 0:
+                return ""
+            lines = []
+            for i, turn in enumerate(list(history)[-OLLAMA_HISTORY_QUESTIONS:], 1):
+                q = " ".join(str(turn.get("question", "")).split())
+                if len(q) > OLLAMA_HISTORY_QUESTION_CHARS:
+                    q = q[:OLLAMA_HISTORY_QUESTION_CHARS].rstrip() + " …"
+                if q:
+                    lines.append(f"[{i}] {q}")
+            return "\n".join(lines)
+
         lines = []
         for i, turn in enumerate(history, 1):
             q = str(turn.get("question", "")).strip()
@@ -730,14 +889,14 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         """
         نص الملخص التراكمي جاهزاً للإدراج في الـ prompt (فارغ لو لا يوجد).
         lite=True: ترويسة إنجليزية قصيرة، والملخص يُقتطع عند
-        _QA_LITE_SUMMARY_MAX_CHARS (الأحدث في آخره فيُحتفظ بالنهاية).
+        OLLAMA_SUMMARY_MAX_CHARS (الأحدث في آخره فيُحتفظ بالنهاية).
         """
         summary = (summary or "").strip()
         if not summary:
             return ""
         if lite:
-            if len(summary) > _QA_LITE_SUMMARY_MAX_CHARS:
-                summary = summary[-_QA_LITE_SUMMARY_MAX_CHARS:].lstrip()
+            if len(summary) > OLLAMA_SUMMARY_MAX_CHARS:
+                summary = summary[-OLLAMA_SUMMARY_MAX_CHARS:].lstrip()
             return (
                 "Cumulative summary of the earlier conversation (context for follow-up "
                 "questions only; numbers come from DATA only):\n" + summary
@@ -764,10 +923,16 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         history (اختياري): آخر أسئلة/أجوبة الجلسة لحل مراجع أسئلة المتابعة.
         summary (اختياري): الملخص التراكمي للمحادثة كلها (داخلي).
         """
-        lite = self.lite
+        if self.lite:
+            return self._lite_assemble(
+                question, stage="plan", rules=self._lite_plan_rules("qa"),
+                cue="JSON PLAN:", reminder=_LITE_PLAN_REMINDER,
+                knowledge_context=knowledge_context, summary=summary, history=history,
+            )
+
         parts = [
-            self._section("RULES", self._qa_plan_rules_lite() if lite else self._qa_plan_rules()),
-            self._section("SQL CONSTRAINTS", SQL_CONSTRAINTS_LITE if lite else SQL_COMMON_CONSTRAINTS),
+            self._section("RULES", self._qa_plan_rules()),
+            self._section("SQL CONSTRAINTS", SQL_COMMON_CONSTRAINTS),
             self._section("SCHEMA", self._build_schema()),
         ]
         if self.relations:
@@ -775,9 +940,8 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         sample_text = self._build_samples()
         if sample_text:
             parts.append(self._section("SAMPLE DATA", sample_text))
-        knowledge_limit = _QA_LITE_KNOWLEDGE_MAX_CHARS if lite else _QA_PLAN_KNOWLEDGE_MAX_CHARS
-        parts.extend(self._knowledge_parts(self._limit_text(knowledge_context, knowledge_limit)))
-        summary_text = self._format_qa_summary(summary, lite)
+        parts.extend(self._knowledge_parts(self._limit_text(knowledge_context, _QA_PLAN_KNOWLEDGE_MAX_CHARS)))
+        summary_text = self._format_qa_summary(summary, False)
         if summary_text:
             parts.append(self._section("CONVERSATION SUMMARY", summary_text))
         # الخطة تحتاج فهم المقصود ووراثة الفلاتر فقط → سجل مضغوط دائماً
@@ -830,6 +994,9 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
         حقيقية بين علامتي اقتباس). النماذج الصغيرة تتعلم من المثال أكثر
         من القاعدة المجردة، وخصوصاً أن تنسخ اسم العمود العربي كاملاً
         بدل ترجمته أو تقسيمه (مثل ال.slim بدل "السليم").
+
+        (لم تعد مستخدمة في lite — حلّ محلها ai/lite_context.build_example
+        التي تدعم القيم المؤسَّسة؛ أُبقيت للتوافق.)
         """
         for alias, info in (self.schema or {}).items():
             cols = list(info.get("columns", {}).items())
@@ -842,24 +1009,6 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
             )
             return f'SELECT "{group_col}", SUM("{num_col}") AS "total" FROM {alias} GROUP BY "{group_col}"'
         return ""
-
-    @trace_calls
-    def _qa_plan_rules_lite(self) -> str:
-        """نسخة إنجليزية مختصرة من قواعد الخطة لمحركات Ollama (توكنات أقل). عناوين الاستعلامات بالعربية."""
-        return f"""You are a data analyst. The user asks a free question about their data. Your ONLY job now is to write the SQL queries that fetch everything needed to answer it.
-
-Rules:
-1. Reply with valid JSON only, no explanation, no code fences, exactly:
-{{"queries": [{{"title": "short Arabic title", "sql": "SELECT ..."}}]}}
-2. Between 1 and {QA_MAX_QUERIES} queries. Query 1 answers the question directly; add 1-3 supporting queries for context (overall total/average, distribution by a related category, monthly trend, top/bottom values). Never repeat a query.
-3. SELECT only, DuckDB syntax. Use table and column names EXACTLY as in SCHEMA (same spelling). Never invent a column; if none fits, drop that part.
-   Column names are Arabic: copy each one character by character from SCHEMA inside double quotes. NEVER translate a column name to English, NEVER split it, and NEVER put a dot or prefix before it (wrong: ال.slim ; right: "السليم"). Valid pattern: {self._sql_example()}
-4. Translate every user condition (customer, product, period, status...) into a precise WHERE. Dates: use the real date column with BETWEEN or DATE_TRUNC/EXTRACT. Supporting queries keep the same filters unless they need the unfiltered total.
-5. Stored text values may be written in another language/spelling than the question (Arabic vs Latin, dashes). If the real value appears in DATA CONTEXT or SAMPLE DATA, use it exactly. Otherwise use ILIKE '%part%' with several likely spellings (OR), or add a lookup query (SELECT DISTINCT column FROM table).
-6. No row limit for lists. If a result would be huge and unreadable, aggregate (GROUP BY with SUM/AVG/COUNT).
-7. Give every aggregated column a clear alias (AS).
-8. Follow-up questions ("and what about...", "only the last day", "show it as a table"): use CONVERSATION SUMMARY and PREVIOUS Q&A to understand the reference and inherit filters the user did not change.
-9. If the new question names a DIFFERENT entity (another customer/product/department), the new question wins: do NOT inherit the previous entity filter."""
 
     @trace_calls
     def _qa_answer_rules(self, answer_length: str) -> str:
@@ -967,7 +1116,9 @@ Rules:
             "3. Tables/rankings/comparisons: a real Markdown table (header row + '---' row + rows). "
             "No code blocks, no '#'/'##' headings. For separate points write each on its own line starting "
             "with '• ' (never '- ', '* ' or '1. ') and leave a blank line between points.\n"
-            "4. SUMMARY and PREVIOUS Q&A only help you understand follow-up questions; DATA always wins.\n"
+            "4. SUMMARY and PREVIOUS QUESTIONS only help you understand follow-up questions; DATA always wins. "
+            "[FACTS] (when present) holds exact totals and top/bottom items computed by code from ALL rows: "
+            "prefer them over your own arithmetic and over the partial rows shown in DATA.\n"
             "5. If a query returned 0 rows, look in the other DATA sets and in NOTES before saying data is "
             "missing: the entity may be spelled differently. Never say 'no data' if it appears elsewhere.\n"
             "6. FAILED QUERIES are incomplete: use no number from them and mention it in one sentence.\n"
@@ -1021,6 +1172,7 @@ Rules:
                    _QA_DATA_MAX_ROWS_PER_DATASET لكل مجموعة (مع ذكر العدد
                    الكلي إن اقتُطعت)، والأعداد العشرية تُقرَّب (_fmt_cell).
                    الجداول الكاملة تبقى ظاهرة للمستخدم في الواجهة.
+                   (lite: OLLAMA_ANSWER_ROWS صفاً + قسم [FACTS] محسوب على كل الصفوف.)
         failed   : [{"title": "...", "error": "..."}] — استعلامات فشلت
                    ولم تدخل التحليل، لتُذكر كقيد في الإجابة.
         summary  : الملخص التراكمي للمحادثة (داخلي) — يُوضَع قبل
@@ -1032,42 +1184,35 @@ Rules:
         if answer_length not in QA_ANSWER_LENGTHS:
             answer_length = "short"
 
+        if self.lite:
+            return self._lite_qa_answer(
+                question, datasets, answer_length, history, failed, summary,
+                knowledge_context, notes,
+            )
+
         data_parts = []
         for i, ds in enumerate(datasets, 1):
             df = ds["df"]
             cols = list(df.columns)
-            if self.lite:
-                header = f"-- DATA {i}: {ds['title']} ({len(df)} rows) --"
-            else:
-                header = f"-- بيانات {i}: {ds['title']} ({len(df)} صف) --"
+            header = f"-- بيانات {i}: {ds['title']} ({len(df)} صف) --"
             if df.empty:
-                data_parts.append(f"{header}\n" + ("(no matching rows)" if self.lite else "(لا توجد صفوف مطابقة)"))
+                data_parts.append(f"{header}\n(لا توجد صفوف مطابقة)")
                 continue
-            max_rows = _QA_DATA_MAX_ROWS_LITE if self.lite else _QA_DATA_MAX_ROWS_PER_DATASET
-            shown = df.head(max_rows)
+            shown = df.head(_QA_DATA_MAX_ROWS_PER_DATASET)
             lines = [" | ".join(str(c) for c in cols)]
             for row in shown.to_dict(orient="records"):
                 lines.append(" | ".join(self._fmt_cell(row.get(c, "")) for c in cols))
             if len(df) > len(shown):
-                lines.append(
-                    f"(showing first {len(shown)} of {len(df)} rows)" if self.lite
-                    else f"(معروض أول {len(shown)} صفاً من إجمالي {len(df)} صفاً)"
-                )
+                lines.append(f"(معروض أول {len(shown)} صفاً من إجمالي {len(df)} صفاً)")
             data_parts.append(header + "\n" + "\n".join(lines))
 
-        if self.lite:
-            # وضع Ollama الخفيف: قواعد إنجليزية مختصرة، بلا STYLE EXAMPLE، وسياق أقل
-            parts = [self._section("RULES", self._qa_answer_rules_lite(answer_length))]
-            parts.extend(self._knowledge_parts(
-                self._limit_text(knowledge_context, _QA_LITE_KNOWLEDGE_MAX_CHARS)))
-        else:
-            parts = [self._section("RULES", self._qa_answer_rules(answer_length))]
-            parts.append(self._section("STYLE EXAMPLE", self._qa_style_example(answer_length)))
-            parts.extend(self._knowledge_parts(knowledge_context))
-        summary_text = self._format_qa_summary(summary, self.lite)
+        parts = [self._section("RULES", self._qa_answer_rules(answer_length))]
+        parts.append(self._section("STYLE EXAMPLE", self._qa_style_example(answer_length)))
+        parts.extend(self._knowledge_parts(knowledge_context))
+        summary_text = self._format_qa_summary(summary, False)
         if summary_text:
             parts.append(self._section("CONVERSATION SUMMARY", summary_text))
-        history_text = self._format_qa_history(history, compact=self.lite)
+        history_text = self._format_qa_history(history, compact=False)
         if history_text:
             parts.append(self._section("PREVIOUS Q&A", history_text))
         parts.append(self._section("DATA", "\n\n".join(data_parts)))
@@ -1077,17 +1222,13 @@ Rules:
             failed_text = "\n".join(f"- {f['title']}: {f.get('error', '')}" for f in failed)
             parts.append(self._section("FAILED QUERIES", failed_text))
         reminder = (
-            "Use ONLY the current DATA for numbers; history and summary are for context only. "
-            "For a follow-up (e.g. 'last day only') answer for everything DATA covers unless the "
-            "user names a specific subset. Write the answer in Arabic."
-            if self.lite else
             "اعتمد على DATA الحالية وحدها في الأرقام؛ السجل والملخص لفهم السياق فقط. "
             "إن كان السؤال متابعة (مثل «لآخر يوم فقط») فأجب عن كل ما تغطيه DATA ما لم "
             "يطلب المستخدم مجموعة محددة."
         )
         parts.append(self._section("REMINDER", reminder))
         parts.append(self._section("QUESTION", question))
-        parts.append("Answer in Arabic (Markdown):" if self.lite else "الإجابة (Markdown):")
+        parts.append("الإجابة (Markdown):")
 
         prompt = "\n\n".join(parts)
         logger.debug(
@@ -1120,35 +1261,607 @@ Rules:
 
     @trace_calls
     def _qa_summary_rules_lite(self) -> str:
-        """نسخة إنجليزية مختصرة لقواعد تحديث الملخص (Ollama) — الناتج بالعربية."""
+        """نسخة إنجليزية مختصرة لقواعد تحديث الملخص (Ollama) — الناتج بالعربية، بحد OLLAMA_SUMMARY_MAX_CHARS."""
         return f"""You maintain the memory of a conversation between a manager and a data analyst. Merge the PREVIOUS SUMMARY (if any) with the NEW question and answer into ONE updated summary, used later only to understand follow-up questions.
 
 Rules:
 1. Output the summary text only: no intro, no title, no code fences.
 2. Write it in Arabic, as short bullet lines, each starting with '• '.
-3. Maximum {QA_SUMMARY_MAX_CHARS} characters. If space is short, drop the oldest details first.
+3. Maximum {OLLAMA_SUMMARY_MAX_CHARS} characters. If space is short, drop the oldest details first.
 4. Keep: topic and goals, filters/periods/customers/products mentioned, key numbers (say what each belongs to), important conclusions, user preferences (e.g. wants tables).
 5. Drop wording, secondary details and full tables. Never invent anything."""
+
+    @staticmethod
+    @trace_calls
+    def _tail_text(text: str, max_chars: int) -> str:
+        """آخر max_chars حرفاً من نص (الأحدث في آخره)، بادئاً من بداية سطر كامل إن أمكن."""
+        text = (text or "").strip()
+        if len(text) <= max_chars:
+            return text
+        tail = text[-max_chars:]
+        nl = tail.find("\n")
+        if 0 <= nl < len(tail) // 2:
+            tail = tail[nl + 1:]
+        return tail.strip()
 
     @trace_calls
     def build_qa_summary(self, old_summary: Optional[str], question: str, answer: str) -> str:
         """
         بناء Prompt تحديث الملخص التراكمي: الملخص السابق + آخر سؤال
         وجواب → ملخص جديد بحد أقصى QA_SUMMARY_MAX_CHARS حرف.
+
+        lite: الجواب مقتطع إلى 1200 حرف (من بدايته)، والملخص القديم إلى آخر
+        800 حرف (الأحدث)، والملخص الجديد بحد أقصى OLLAMA_SUMMARY_MAX_CHARS.
         """
         answer = (answer or "").strip()
+
+        if self.lite:
+            if len(answer) > _LITE_SUMMARY_ANSWER_MAX_CHARS:
+                answer = answer[:_LITE_SUMMARY_ANSWER_MAX_CHARS].rstrip() + " …"
+            old = self._tail_text(old_summary, _LITE_SUMMARY_OLD_MAX_CHARS) \
+                or "(no previous summary — this is the start of the conversation)"
+            q = " ".join(str(question).split())
+            if len(q) > _LITE_SUMMARY_QUESTION_MAX_CHARS:
+                q = q[:_LITE_SUMMARY_QUESTION_MAX_CHARS].rstrip() + " …"
+            parts = [
+                self._lite_section("RULES", self._qa_summary_rules_lite()),
+                self._lite_section("PREVIOUS SUMMARY", old),
+                self._lite_section("NEW QUESTION", q),
+                self._lite_section("NEW ANSWER", answer),
+                "Updated summary (Arabic):",
+            ]
+            prompt = "\n\n".join(parts)
+            logger.debug("QA summary (lite) prompt built: %d chars", len(prompt))
+            return prompt
+
         if len(answer) > _QA_SUMMARY_ANSWER_MAX_CHARS:
             answer = answer[:_QA_SUMMARY_ANSWER_MAX_CHARS].rstrip() + " …"
 
         old = (old_summary or "").strip() or "(لا يوجد ملخص سابق — هذه بداية المحادثة)"
 
         parts = [
-            self._section("RULES", self._qa_summary_rules_lite() if self.lite else self._qa_summary_rules()),
+            self._section("RULES", self._qa_summary_rules()),
             self._section("PREVIOUS SUMMARY", old),
             self._section("NEW QUESTION", str(question).strip()),
             self._section("NEW ANSWER", answer),
-            "Updated summary (Arabic):" if self.lite else "الملخص المحدَّث:",
+            "الملخص المحدَّث:",
         ]
         prompt = "\n\n".join(parts)
         logger.debug("QA summary prompt built: %d chars", len(prompt))
+        return prompt
+
+    # ══════════════════════════════════════════════════════════
+    #  🆕 وضع Ollama الخفيف — البناء والميزانية (lite فقط)
+    # ══════════════════════════════════════════════════════════
+
+    @staticmethod
+    def _lite_section(title: str, content: str) -> str:
+        """قسم lite: [TITLE] ثم المحتوى مباشرة (بلا حدود '─' التي تستهلك توكنات)."""
+        return f"[{title}]\n{content}"
+
+    @staticmethod
+    def _qi(name) -> str:
+        """اقتباس معرّف بعلامتي اقتباس مزدوجتين."""
+        return '"' + str(name).replace('"', '""') + '"'
+
+    @staticmethod
+    def _lit(value) -> str:
+        """نص حرفي SQL بعلامتي اقتباس مفردتين."""
+        return "'" + str(value).replace("'", "''") + "'"
+
+    @trace_calls
+    def _lite_budget_chars(self, stage: str) -> int:
+        """
+        ميزانية أحرف الـ prompt للمرحلة: (num_ctx − num_predict) × CPT × 0.85،
+        بسقف إضافي 74% من num_ctx × CPT (معيار القبول: تقدير التوكنات < 75%).
+        stage: "sql" | "plan" | "answer" | "summary".
+        """
+        predict = {
+            "sql": OLLAMA_NUM_PREDICT_SQL, "plan": OLLAMA_NUM_PREDICT_PLAN,
+            "answer": OLLAMA_NUM_PREDICT_ANSWER, "summary": OLLAMA_NUM_PREDICT_SUMMARY,
+        }[stage]
+        by_room = (self.num_ctx - predict) * OLLAMA_CHARS_PER_TOKEN * _LITE_BUDGET_RATIO
+        by_fraction = self.num_ctx * OLLAMA_CHARS_PER_TOKEN * _LITE_MAX_CTX_FRACTION
+        return int(min(by_room, by_fraction))
+
+    @trace_calls
+    def _lite_user_rules(self) -> str:
+        """قواعد المستخدم المخصصة (لو غيّر الافتراضي) مقتطعة — تُلحق بقسم RULES."""
+        custom = (self.ai_rules or "").strip()
+        if not custom or custom == DEFAULT_AI_RULES.strip():
+            return ""
+        return "USER RULES: " + " ".join(self._limit_text(custom, _LITE_USER_RULES_MAX_CHARS).split())
+
+    @trace_calls
+    def _lite_sql_rules(self, result_type: Optional[str] = None) -> str:
+        parts = [_LITE_SQL_INTRO, SQL_CONSTRAINTS_LITE]
+        hint = _LITE_RESULT_HINTS.get(result_type or "")
+        if hint:
+            parts.append(hint)
+        user = self._lite_user_rules()
+        if user:
+            parts.append(user)
+        return "\n".join(parts)
+
+    @trace_calls
+    def _lite_plan_rules(self, kind: str) -> str:
+        """قواعد خطة الاستعلامات (kind: "qa" | "story") — JSON فقط وبهروب الاقتباس."""
+        if kind == "story":
+            intro = ("You are a data analyst planning a full analytical report. "
+                     "Write the SQL queries that fetch the data needed for it.")
+            n = OLLAMA_STORY_MAX_QUERIES
+            count_rule = (
+                "1. Between 1 and " + str(n) + " queries; each adds a different angle "
+                "(trend, distribution by category, comparison). Never repeat a query."
+            )
+            follow_rule = ""
+        else:
+            intro = ("You are a data analyst. Write the SQL queries needed to answer "
+                     "the user's question about their data.")
+            n = OLLAMA_QA_MAX_QUERIES
+            count_rule = (
+                "1. Between 1 and " + str(n) + " queries. Query 1 answers the question directly; add one "
+                "supporting query (overall total/average or trend) only if it helps. Never repeat a query."
+            )
+            follow_rule = (
+                "\n7. Follow-up questions (\"and what about...\", \"only the last day\"): use SUMMARY and "
+                "PREVIOUS QUESTIONS to understand the reference and keep the same filters, unless the new "
+                "question names a DIFFERENT entity (then do not inherit the old entity filter)."
+            )
+        text = (
+            intro + "\n"
+            "Reply with valid JSON only (no explanation, no code fences), exactly:\n"
+            '{"queries": [{"title": "short Arabic title", "sql": "SELECT ..."}]}\n'
+            + count_rule + "\n"
+            "2. SELECT only, DuckDB syntax. Use table and column names exactly as written in COLUMN NAMES, "
+            "inside double quotes. Never invent a column; if none fits, drop that part. NEVER use backticks.\n"
+            "3. Translate every condition of the question into WHERE. Filter on a text value only if it appears "
+            "in VALUES or in the question; copy VALUES exactly. Dates: use the real date column with BETWEEN "
+            "or DATE_TRUNC/EXTRACT.\n"
+            "4. Prefer aggregation (GROUP BY with SUM/AVG/COUNT) over raw rows; alias every aggregate (AS). "
+            "No LIMIT unless the question asks for a specific number of rows.\n"
+            "5. Tables may already be filtered externally: do not re-apply that.\n"
+            "6. Inside the JSON, escape every double quote of the SQL as \\\" (valid JSON)."
+            + follow_rule
+        )
+        user = self._lite_user_rules()
+        return text + ("\n" + user if user else "")
+
+    # ── أقسام SCHEMA / COLUMN NAMES / VALUES / EXAMPLE ──
+
+    @trace_calls
+    def _lite_schema_text(self, schema: dict) -> str:
+        """وصف مضغوط: table(col TYPE, ...) + سطر JOIN لكل علاقة يغطيها الـ schema."""
+        if not schema:
+            return "no tables loaded"
+        lines = []
+        for alias, info in schema.items():
+            cols = (info or {}).get("columns", {})
+            lines.append(f"{alias}(" + ", ".join(f"{c} {t}" for c, t in cols.items()) + ")")
+        for r in filter_relations(self.relations, schema):
+            lines.append(f"JOIN {r['from_table']}.{r['from_col']} = {r['to_table']}.{r['to_col']}")
+        return "\n".join(lines)
+
+    @trace_calls
+    def _lite_names_text(self, schema: dict) -> str:
+        """القائمة البيضاء: أسماء الجداول وأعمدتها مقتبسة جاهزة للنسخ."""
+        lines = ["Copy these names exactly (columns inside double quotes).",
+                 "Tables: " + ", ".join(schema)]
+        for alias, info in schema.items():
+            cols = (info or {}).get("columns", {})
+            lines.append(f"{alias}: " + ", ".join(self._qi(c) for c in cols))
+        return "\n".join(lines)
+
+    @trace_calls
+    def _lite_values_text(self, schema: dict) -> str:
+        """قيم فعلية مؤسَّسة (للأعمدة الموجودة في الـ schema الحالي فقط)."""
+        lines = []
+        for table, cols in (self.grounded or {}).items():
+            have = ((schema.get(table) or {}).get("columns")) or {}
+            for col, vals in cols.items():
+                if col in have and vals:
+                    lines.append(f"{table}.{self._qi(col)}: " + " | ".join(self._lit(v) for v in vals))
+        if not lines:
+            return ""
+        return ("Real values found in the data for words of the question "
+                "(copy them exactly into WHERE):\n" + "\n".join(lines))
+
+    @trace_calls
+    def _lite_example_text(self, schema: dict, stage: str) -> str:
+        """مثال SQL صحيح (أو خطة JSON بهروب صحيح في مرحلة الخطة)؛ فارغ لو لا مثال."""
+        sql = build_example(schema, self.grounded)
+        if not sql:
+            return ""
+        if stage == "plan":
+            body = json.dumps({"queries": [{"title": "عنوان قصير", "sql": sql}]}, ensure_ascii=False)
+            return ("Valid JSON plan format (names/values come from this data; answer the real question, "
+                    "do not copy blindly):\n" + body)
+        return ("Valid syntax example (copy the style, not the content; answer the real question):\n" + sql)
+
+    @trace_calls
+    def _lite_trim_schema(self, question: str, max_columns: int) -> dict:
+        """
+        قص أعمدة الـ schema الحالي إلى max_columns لكل جدول (أولوية: مطابقة
+        السؤال ← مفاتيح الربط ← measure/date...)، مع إبقاء أعمدة VALUES دائماً.
+        """
+        if not self.schema:
+            return {}
+        trimmed = select_schema(
+            self.schema, question, self.relations, None,
+            max_tables=len(self.schema), max_columns=max_columns,
+        )
+        out = {}
+        for alias, info in self.schema.items():
+            full = (info or {}).get("columns") or {}
+            keep = set((trimmed.get(alias) or {}).get("columns", {}))
+            keep |= set((self.grounded.get(alias) or {})) & set(full)
+            out[alias] = {"columns": {c: t for c, t in full.items() if c in keep}, "sample": []}
+        return out
+
+    # ── المُجمِّع العام لـ prompts SQL والخطة ──
+
+    @trace_calls
+    def _lite_assemble(
+        self,
+        question: str,
+        *,
+        stage: str,
+        rules: str,
+        cue: str,
+        reminder: str,
+        knowledge_context: Optional[str] = None,
+        summary: Optional[str] = None,
+        history: Optional[list] = None,
+    ) -> str:
+        """
+        يجمّع prompt مسار lite بالترتيب المحدد ويطبّق الميزانية (راجع توثيق الوحدة):
+        RULES ← SCHEMA ← COLUMN NAMES ← [DATA CONTEXT] ← VALUES ← HINTS ← EXAMPLE
+        ← SUMMARY ← PREVIOUS QUESTIONS ← QUESTION ← REMINDER ← cue.
+        """
+        schema = self.schema or {}
+        hints = question_hints(question, {t: (i or {}).get("columns", {}) for t, i in schema.items()}) \
+            if schema else []
+        example = self._lite_example_text(schema, stage) if PROMPT_FEWSHOT_ENABLED and schema else ""
+        summary_text = self._format_qa_summary(summary, True)
+        history_text = self._format_qa_history(history, lite=True)
+        knowledge = self._limit_text(knowledge_context, OLLAMA_KNOWLEDGE_MAX_CHARS)
+
+        def render(sch: dict, keep: dict, kn: str) -> str:
+            parts = [self._lite_section("RULES", rules),
+                     self._lite_section("SCHEMA", self._lite_schema_text(sch))]
+            if PROMPT_COLUMN_WHITELIST and sch:
+                parts.append(self._lite_section("COLUMN NAMES", self._lite_names_text(sch)))
+            if kn:
+                parts.append(self._lite_section("DATA CONTEXT", KNOWLEDGE_RULES_LITE + "\n\n" + kn))
+            values = self._lite_values_text(sch)
+            if values:
+                parts.append(self._lite_section("VALUES", values))
+            if keep["hints"] and hints:
+                parts.append(self._lite_section("HINTS", "\n".join("• " + h for h in hints)))
+            if keep["example"] and example:
+                parts.append(self._lite_section("EXAMPLE", example))
+            if keep["summary"] and summary_text:
+                parts.append(self._lite_section("SUMMARY", summary_text))
+            if keep["previous"] and history_text:
+                parts.append(self._lite_section("PREVIOUS QUESTIONS", history_text))
+            parts.append(self._lite_section("QUESTION", question))
+            if PROMPT_RULES_REMINDER and reminder:
+                parts.append(self._lite_section("REMINDER", reminder))
+            parts.append(cue)
+            return "\n\n".join(parts)
+
+        budget = self._lite_budget_chars(stage)
+        keep = {"example": True, "hints": True, "summary": True, "previous": True}
+        present = {"example": bool(example), "hints": bool(hints),
+                   "summary": bool(summary_text), "previous": bool(history_text)}
+        dropped: list = []
+        cur_schema = schema
+        prompt = render(cur_schema, keep, knowledge)
+
+        # ١) إسقاط أقسام السياق بالترتيب: EXAMPLE ← HINTS ← SUMMARY ← PREVIOUS
+        if len(prompt) > budget:
+            for name in ("example", "hints", "summary", "previous"):
+                if not present[name]:
+                    continue
+                keep[name] = False
+                dropped.append(name)
+                prompt = render(cur_schema, keep, knowledge)
+                if len(prompt) <= budget:
+                    break
+
+        # ٢) أعمدة إضافية: قص تدريجي (12 ← 8 ← 6 لكل جدول)
+        if len(prompt) > budget and schema:
+            for m in _LITE_COLUMN_TRIM_STEPS:
+                cur_schema = self._lite_trim_schema(question, m)
+                dropped.append(f"columns<={m}")
+                prompt = render(cur_schema, keep, knowledge)
+                if len(prompt) <= budget:
+                    break
+
+        # ٣) ملاذ أخير: تقليص/إسقاط سياق المعرفة
+        if len(prompt) > budget and knowledge:
+            base = render(cur_schema, keep, "")
+            room = budget - len(base) - len(KNOWLEDGE_RULES_LITE) - 60
+            knowledge = self._limit_text(knowledge, room) if room >= 300 else ""
+            dropped.append("knowledge" if not knowledge else "knowledge(trimmed)")
+            prompt = render(cur_schema, keep, knowledge)
+
+        if len(prompt) > budget:
+            logger.warning(
+                "Lite %s prompt still over budget after trimming: %d > %d chars (num_ctx=%d)",
+                stage, len(prompt), budget, self.num_ctx,
+            )
+        logger.debug(
+            "Lite %s prompt built: %d/%d chars, dropped=%s", stage, len(prompt), budget, dropped,
+        )
+        return prompt
+
+    # ── إعادة المحاولة القصيرة ──
+
+    @trace_calls
+    def _lite_used_tables(self, sql: str) -> list:
+        """الجداول المذكورة في SQL (بالاسم)؛ لو لا شيء فكل جداول الـ schema."""
+        used = [
+            alias for alias in (self.schema or {})
+            if re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", sql or "", re.IGNORECASE)
+        ]
+        return used or list(self.schema or {})
+
+    @trace_calls
+    def _lite_sql_retry(self, question: str, failed_sql: str, error_message: str) -> str:
+        """prompt قصير لتصحيح SQL فشل: قواعد + أعمدة الجداول المستخدمة + السؤال + SQL الخاطئ + الخطأ."""
+        used = self._lite_used_tables(failed_sql)
+        sub = {t: self.schema[t] for t in used if t in (self.schema or {})}
+        err = " ".join(str(error_message or "").split())[:_LITE_RETRY_ERROR_MAX_CHARS]
+
+        rules = (
+            "The SQL query below failed. Output ONLY the corrected DuckDB SQL (one SELECT or WITH ... SELECT): "
+            "no explanation, no markdown.\n"
+            "Use column names exactly as written in COLUMN NAMES (inside double quotes). Never invent names, "
+            "never translate them, never put a dot or prefix before them. NEVER use backticks.\n"
+            "Filter on a text value only if it was in the user's question; no LIMIT unless asked."
+        )
+        if "Referenced table" in (error_message or ""):
+            rules += ("\nThe error means a dot inside a column name (like ال.slim) was read as a table prefix: "
+                      "copy Arabic column names verbatim, with no dot.")
+        parts = [self._lite_section("RULES", rules)]
+        if sub:
+            parts.append(self._lite_section("COLUMN NAMES", self._lite_names_text(sub)))
+        parts += [
+            self._lite_section("QUESTION", question),
+            self._lite_section("FAILED SQL", failed_sql),
+            self._lite_section("ERROR", err),
+            "SQL QUERY:",
+        ]
+        prompt = "\n\n".join(parts)
+        logger.debug("Lite SQL retry prompt built: %d chars, tables=%s", len(prompt), used)
+        return prompt
+
+    @trace_calls
+    def _lite_plan_retry(self, original_prompt: str, bad_output: str, error_message: str) -> str:
+        """الـ prompt الأصلي للخطة (ضمن الميزانية أصلاً) + ملاحظة خطأ إنجليزية قصيرة."""
+        bad = " ".join(str(bad_output or "").split())[:300]
+        err = " ".join(str(error_message or "").split())[:200]
+        note = (
+            "Your previous reply was not valid JSON for the plan.\n"
+            f"Problem: {err}\n"
+            f"Previous reply (start): {bad}\n"
+            "Reply again with the JSON plan ONLY, escaping every double quote inside \"sql\" as \\\"."
+        )
+        return original_prompt + "\n\n" + self._lite_section("ERROR", note)
+
+    # ── مرحلتا الإجابة والسرد ──
+
+    @staticmethod
+    def _clip_cell(text: str) -> str:
+        text = " ".join(str(text).split())
+        return text if len(text) <= _LITE_CELL_MAX_CHARS else text[:_LITE_CELL_MAX_CHARS - 1] + "…"
+
+    @trace_calls
+    def _lite_dataset_block(self, index: int, title: str, df, max_rows: int) -> str:
+        header = f"-- DATA {index}: {title} ({len(df)} rows) --"
+        if df.empty:
+            return header + "\n(no matching rows)"
+        cols = list(df.columns)
+        shown = df.head(max_rows)
+        lines = [" | ".join(str(c) for c in cols)]
+        for row in shown.to_dict(orient="records"):
+            lines.append(" | ".join(self._clip_cell(self._fmt_cell(row.get(c, ""))) for c in cols))
+        if len(df) > len(shown):
+            lines.append(f"(showing first {len(shown)} of {len(df)} rows)")
+        return header + "\n" + "\n".join(lines)
+
+    @staticmethod
+    def _row_steps(max_rows: int) -> list:
+        """تسلسل أعداد الصفوف عند التقليص: max ← نصفه ← الحد الأدنى."""
+        steps = [max_rows]
+        for r in (max(_LITE_ROWS_MIN, max_rows // 2), _LITE_ROWS_MIN):
+            if r < steps[-1]:
+                steps.append(r)
+        return steps
+
+    @staticmethod
+    @trace_calls
+    def _facts_block(datasets: list) -> str:
+        """
+        أرقام محسوبة بـ pandas على كل صفوف كل مجموعة (لا المعروض فقط): عدد
+        الصفوف، مجموع كل عمود رقمي (ما عدا المعرّفات/أجزاء التاريخ)، وأعلى/أدنى
+        3 عناصر حسب أول عمود رقمي مع أول عمود غير رقمي كتسمية.
+        """
+        fmt = PromptBuilder._fmt_cell
+        lines = []
+        for i, ds in enumerate(datasets, 1):
+            df = ds["df"]
+            parts = [f"rows={len(df)}"]
+            if len(df):
+                numeric = [
+                    c for c in df.columns
+                    if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
+                ]
+                sums = [c for c in numeric if not _FACTS_SKIP_SUM_RE.search(str(c))][:_FACTS_MAX_SUM_COLUMNS]
+                for c in sums:
+                    total = float(pd.to_numeric(df[c], errors="coerce").sum())
+                    parts.append(f'SUM("{c}")={fmt(total)}')
+
+                label = next((c for c in df.columns if c not in numeric), None)
+                if sums and label is not None:
+                    measure = sums[0]
+                    sub = df[[label, measure]].dropna(subset=[measure])
+                    if len(sub) >= 2:
+                        def items(frame):
+                            return ", ".join(
+                                f"{PromptBuilder._clip_cell(r[label])} ({fmt(float(r[measure]))})"
+                                for _, r in frame.iterrows()
+                            )
+                        parts.append(f'top 3 by "{measure}": {items(sub.nlargest(3, measure))}')
+                        if len(sub) > 3:
+                            parts.append(f"bottom 3: {items(sub.nsmallest(3, measure))}")
+            lines.append(f"{i}. {ds['title']}: " + "; ".join(parts))
+        return "\n".join(lines)
+
+    @trace_calls
+    def _lite_qa_answer(
+        self, question, datasets, answer_length, history, failed, summary,
+        knowledge_context, notes,
+    ) -> str:
+        """
+        prompt إجابة سؤال وجواب في lite: OLLAMA_ANSWER_ROWS صفاً لكل مجموعة +
+        [FACTS] على كل الصفوف. عند تجاوز الميزانية: المعرفة ← الأسئلة السابقة
+        ← الملخص، ثم تقليص الصفوف (حتى 5).
+        """
+        summary_text = self._format_qa_summary(summary, True)
+        history_text = self._format_qa_history(history, lite=True)
+        knowledge = self._limit_text(knowledge_context, OLLAMA_KNOWLEDGE_MAX_CHARS)
+        facts = self._facts_block(datasets) if QA_FACTS_ENABLED else ""
+        notes_text = "\n".join(f"- {n}" for n in notes) if notes else ""
+        failed_text = "\n".join(f"- {f['title']}: {f.get('error', '')}" for f in failed) if failed else ""
+        reminder = (
+            "Use ONLY the current DATA/FACTS for numbers; the summary and previous questions are for "
+            "context only. For a follow-up (e.g. 'last day only') answer for everything DATA covers unless "
+            "the user names a specific subset. Write the answer in Arabic."
+        )
+        rules = self._qa_answer_rules_lite(answer_length)
+
+        def render(rows: int, keep: dict) -> str:
+            parts = [self._lite_section("RULES", rules)]
+            if keep["knowledge"] and knowledge:
+                parts.append(self._lite_section("DATA CONTEXT", KNOWLEDGE_RULES_LITE + "\n\n" + knowledge))
+            if keep["summary"] and summary_text:
+                parts.append(self._lite_section("SUMMARY", summary_text))
+            if keep["previous"] and history_text:
+                parts.append(self._lite_section("PREVIOUS QUESTIONS", history_text))
+            data = "\n\n".join(
+                self._lite_dataset_block(i, ds["title"], ds["df"], rows) for i, ds in enumerate(datasets, 1)
+            )
+            parts.append(self._lite_section("DATA", data))
+            if facts:
+                parts.append(self._lite_section(
+                    "FACTS",
+                    "Exact values computed by code from ALL rows (including rows not shown in DATA). "
+                    "Prefer them over your own arithmetic.\n" + facts))
+            if notes_text:
+                parts.append(self._lite_section("NOTES", notes_text))
+            if failed_text:
+                parts.append(self._lite_section("FAILED QUERIES", failed_text))
+            parts.append(self._lite_section("REMINDER", reminder))
+            parts.append(self._lite_section("QUESTION", question))
+            parts.append("Answer in Arabic (Markdown):")
+            return "\n\n".join(parts)
+
+        budget = self._lite_budget_chars("answer")
+        keep = {"knowledge": True, "previous": True, "summary": True}
+        present = {"knowledge": bool(knowledge), "previous": bool(history_text), "summary": bool(summary_text)}
+        dropped: list = []
+        steps = self._row_steps(OLLAMA_ANSWER_ROWS)
+        prompt = render(steps[0], keep)
+
+        if len(prompt) > budget:
+            for name in ("knowledge", "previous", "summary"):
+                if not present[name]:
+                    continue
+                keep[name] = False
+                dropped.append(name)
+                prompt = render(steps[0], keep)
+                if len(prompt) <= budget:
+                    break
+        if len(prompt) > budget:
+            for rows in steps[1:]:
+                dropped.append(f"rows<={rows}")
+                prompt = render(rows, keep)
+                if len(prompt) <= budget:
+                    break
+        if len(prompt) > budget:
+            logger.warning(
+                "Lite answer prompt still over budget after trimming: %d > %d chars (num_ctx=%d)",
+                len(prompt), budget, self.num_ctx,
+            )
+        logger.debug(
+            "Lite QA answer prompt built: %d/%d chars, %d dataset(s), dropped=%s",
+            len(prompt), budget, len(datasets), dropped,
+        )
+        return prompt
+
+    @trace_calls
+    def _story_writing_rules_lite(self) -> str:
+        """قواعد السرد المختصرة (إنجليزية، الناتج عربي Markdown)."""
+        text = (
+            "You are a data analyst. Write a short analytical report in clear Modern Standard Arabic "
+            "(Markdown) using DATA only.\n"
+            "1. Use only numbers and names that appear in DATA. Never invent. Simple math (difference, %, "
+            "sum) is allowed if correct.\n"
+            "2. Structure: two or three headings written as '### title', then a closing '### الخلاصة' with "
+            "2-3 sentences. Never use '#' or '##' headings.\n"
+            "3. For separate points write each on its own line starting with '• ' (never '- ', '* ' or "
+            "'1. ') and leave a blank line between points.\n"
+            "4. Put key numbers in **bold**. To compare several items use a real Markdown table (header row "
+            "+ '---' row + rows). No code blocks.\n"
+            "5. Do not copy dataset titles as headings: merge what all datasets show. Do not mention being "
+            "a model, SQL, table names or your analysis steps."
+        )
+        user = self._lite_user_rules()
+        return text + ("\n" + user if user else "")
+
+    @trace_calls
+    def _lite_story_multi(self, question: str, datasets: list, max_rows: int,
+                          knowledge_context: Optional[str]) -> str:
+        """سرد lite: OLLAMA_STORY_ROWS صفاً (أو max_rows إن كان أقل) لكل مجموعة، ضمن الميزانية."""
+        knowledge = self._limit_text(knowledge_context, OLLAMA_KNOWLEDGE_MAX_CHARS)
+        rules = self._story_writing_rules_lite()
+        top_rows = max(1, min(int(max_rows), OLLAMA_STORY_ROWS))
+
+        def render(rows: int, kn: str) -> str:
+            parts = [self._lite_section("RULES", rules)]
+            if kn:
+                parts.append(self._lite_section("DATA CONTEXT", KNOWLEDGE_RULES_LITE + "\n\n" + kn))
+            data = "\n\n".join(
+                self._lite_dataset_block(i, ds["title"], ds["df"], rows) for i, ds in enumerate(datasets, 1)
+            )
+            parts.append(self._lite_section("DATA", data))
+            parts.append(self._lite_section("QUESTION", question))
+            parts.append("Markdown analysis (Arabic):")
+            return "\n\n".join(parts)
+
+        budget = self._lite_budget_chars("answer")
+        steps = self._row_steps(top_rows)
+        dropped: list = []
+        prompt = render(steps[0], knowledge)
+        if len(prompt) > budget and knowledge:
+            knowledge = ""
+            dropped.append("knowledge")
+            prompt = render(steps[0], "")
+        if len(prompt) > budget:
+            for rows in steps[1:]:
+                dropped.append(f"rows<={rows}")
+                prompt = render(rows, knowledge)
+                if len(prompt) <= budget:
+                    break
+        if len(prompt) > budget:
+            logger.warning(
+                "Lite story prompt still over budget after trimming: %d > %d chars (num_ctx=%d)",
+                len(prompt), budget, self.num_ctx,
+            )
+        logger.debug(
+            "Lite story prompt built: %d/%d chars, %d dataset(s), dropped=%s",
+            len(prompt), budget, len(datasets), dropped,
+        )
         return prompt

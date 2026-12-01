@@ -42,6 +42,17 @@ QA_HISTORY_TURNS رُفع إلى 10، وأُضيف QA_SUMMARY_MAX_CHARS لتحد
 ثوابت core/query_engine.py: كاش الجداول المحمَّلة (تفعيل/سقف ذاكرة/
 مهلة) والتصحيح الاستباقي لأسماء الأعمدة قبل التنفيذ. كل ميزة منها
 تُعطَّل بقيمة واحدة هنا للرجوع للسلوك السابق بالضبط.
+
+🆕 وضع Ollama الخفيف (قسم OLLAMA_* / SQL_PREVALIDATE_VALUES أدناه):
+--------------------------------------------------------------------
+النماذج المحلية الصغيرة (num_ctx≈4096) تهلوس عند طول الـ prompt لأن
+Ollama يقتطع بدايته (حيث القواعد). ثوابت هذا القسم تضبط ميزانية الـ
+prompt والمخرجات وعدد الجداول/الأعمدة/الصفوف/الاستعلامات لمحرك Ollama
+فقط (lite = المحرك OllamaEngine)، وتُستهلك في ai/prompt_builder.py
+وai/lite_context.py وai/ai_manager.py وai/ollama.py وcore/knowledge_manager.py.
+المحركات السحابية لا تتأثر بها، عدا:
+  - SQL_PREVALIDATE_VALUES (فحص القيم قبل التنفيذ — لكل المحركات)
+  - VALUE_AUTOPICK_MIN_SCORE (عتبة الاختيار التلقائي في ذلك الفحص)
 """
 
 import os
@@ -93,6 +104,9 @@ DEFAULT_SETTINGS = {
     "max_tries"  : 3,
     "timeout"    : 30,
     "ollama_timeout": OLLAMA_TIMEOUT_SECONDS,
+    # نافذة سياق Ollama (num_ctx). None = تلقائي (4096، و6144 للنماذج 3b)؛
+    # رقم صريح يتغلّب على التلقائي.
+    "ollama_num_ctx": None,
     "retry_delay": 10,
     "theme"      : "arctic_light",
     "language"   : "ar",
@@ -161,10 +175,12 @@ RESOLVER_AI_SAMPLE_VALUES = 5        # عدد قيم العمود النموذج
 RESOLVER_MAX_DISTINCT_SCANNED = 20000
 
 # ─── جودة الـ prompt والمخرجات (ai/prompt_builder.py + ai/ai_manager.py) ───
-# حرارة توليد SQL وخطط الاستعلامات (JSON). 0 = حتمي (أقل هلوسة). None = استخدام
-# حرارة المشروع من الإعدادات كما كان قبل المرحلة 2.
+# حرارة توليد SQL وخطط الاستعلامات (JSON). 0 = حتمي (أقل هلوسة).
+# ⚠️ تُطبَّق على محرك Ollama فقط (المحلي)؛ المحركات السحابية تبقى على حرارة
+# المشروع من الإعدادات. None = استخدام حرارة المشروع حتى مع Ollama.
 AI_PLAN_TEMPERATURE = 0.0
-# سقف حرارة الإجابة النصية (QA/Story): الأقل بين حرارة المشروع وهذا السقف.
+# سقف حرارة الإجابة النصية (QA/Story/الملخص): الأقل بين حرارة المشروع وهذا
+# السقف. ⚠️ يُطبَّق على Ollama فقط؛ السحابي يستخدم حرارة المشروع كما هي.
 # None = بلا سقف (حرارة المشروع كما هي).
 AI_ANSWER_TEMPERATURE_MAX = 0.2
 
@@ -189,6 +205,50 @@ QA_FACTS_ENABLED = True
 # فحص أرقام نص الإجابة مقابل البيانات بعد التوليد؛ عند رقم غير مدعوم تُعاد
 # الكتابة مرة واحدة بتنبيه، ثم يُضاف سطر تحذير للمستخدم إن بقي الخلل
 QA_ANSWER_VALIDATION_ENABLED = True
+
+# ─── وضع Ollama الخفيف (lite = المحرك OllamaEngine) ─────────
+# تقدير عدد الأحرف لكل توكن للنصوص العربية/المختلطة (محافِظ: العربية
+# تستهلك توكنات أكثر من الإنجليزية). يُستخدم لحساب ميزانية الـ prompt
+# وسقف num_predict قبل الإرسال (لا tokenizer مطابق للنموذج متاح).
+OLLAMA_CHARS_PER_TOKEN = 2.2
+
+# سقف توكنات الرد حسب المرحلة (يحل محل AI_PLAN_MAX_OUTPUT_TOKENS=4096 مع Ollama
+# كي لا يساوي سقف الرد نافذة السياق كلها)
+OLLAMA_NUM_PREDICT_SQL = 300        # استعلام SQL واحد
+OLLAMA_NUM_PREDICT_PLAN = 600       # خطة استعلامات (JSON)
+OLLAMA_NUM_PREDICT_ANSWER = 700     # إجابة سؤال وجواب / سرد
+OLLAMA_NUM_PREDICT_SUMMARY = 350    # تحديث الملخص التراكمي
+OLLAMA_NUM_PREDICT_KNOWLEDGE = 900  # طبقتا المعرفة ب وج (JSON)
+
+# تقليص السياق المُرسَل
+OLLAMA_MAX_TABLES = 3               # أقصى عدد جداول في schema الـ prompt
+OLLAMA_MAX_COLUMNS_PER_TABLE = 20   # أقصى عدد أعمدة لكل جدول
+OLLAMA_QA_MAX_QUERIES = 2           # أقصى استعلامات خطة سؤال وجواب
+OLLAMA_STORY_MAX_QUERIES = 3        # أقصى استعلامات خطة السرد
+OLLAMA_STORY_ROWS = 25              # صفوف كل مجموعة بيانات في prompt السرد
+OLLAMA_ANSWER_ROWS = 20             # صفوف كل مجموعة بيانات في prompt الإجابة
+
+# ذاكرة المحادثة في نافذة Ollama: آخر سؤال فقط (أسئلة بلا أجوبة) + الملخص
+OLLAMA_HISTORY_QUESTIONS = 1
+OLLAMA_HISTORY_QUESTION_CHARS = 150
+OLLAMA_SUMMARY_MAX_CHARS = 1000     # أقصى طول للملخص التراكمي مع Ollama
+OLLAMA_KNOWLEDGE_MAX_CHARS = 1200   # أقصى طول لقسم DATA CONTEXT مع Ollama
+
+# بذرة توليد ثابتة (مع حرارة 0.0 تعطي نفس الناتج لنفس الـ prompt)
+OLLAMA_SEED = 42
+
+# طبقتا المعرفة مع Ollama
+OLLAMA_INSIGHT_QUERIES = 2          # استعلامات تخطيط الـ insights (بدل KNOWLEDGE_INSIGHT_QUERIES)
+OLLAMA_SEMANTIC_CHUNK_COLUMNS = 6   # أعمدة الجدول في استدعاء الطبقة ب الواحد
+
+# ─── فحص القيم قبل التنفيذ (لكل المحركات) ───────────────────
+# تشغيل ValueResolver على الـ SQL قبل تنفيذه لتصحيح قيم نصية لا تطابق
+# البيانات (مثل 'سانا جاز' مقابل 'SANA - GAS'). False = الفحص بعد النتيجة
+# الفارغة فقط كما كان.
+SQL_PREVALIDATE_VALUES = True
+# أدنى درجة لاختيار أفضل مرشح تلقائياً في السياقات غير التفاعلية
+# (لوحات المعلومات وخطط QA/Story) حين لا يحسم الـ Resolver الاختيار.
+VALUE_AUTOPICK_MIN_SCORE = 0.7
 
 # ─── صيانة وأداء project.db (core/project_db.py) ───────────
 # كاش get_settings مرتبط ببصمة ملف القاعدة (يُبطَل تلقائياً بأي كتابة).

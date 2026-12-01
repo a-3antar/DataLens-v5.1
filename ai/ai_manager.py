@@ -17,7 +17,7 @@ max_queries (افتراضيه STORY_MAX_QUERIES = السلوك القديم با
 🆕 ذاكرة المحادثة الداخلية (ملخص تراكمي):
 -------------------------------------------
 - answer_question تستقبل summary (اختياري) — ملخص تراكمي لكل المحادثة
-  السابقة، يُمرَّر لمرحلتي الخطة والإجابة مع آخر QA_HISTORY_TURNS
+  السابقة، يُمرَّر لمرحلتي الخطة والإجابة مع آخر _qa_window()
   سؤال/جواب، فيكون كل رد متابعة لما سبق حتى لو خرجت الأسئلة القديمة
   من النافذة.
 - summarize_qa_memory: استفسار AI منفصل تماماً عن answer_question —
@@ -83,14 +83,67 @@ _resolve_planned_zero_rows، وبما أنه لا يوجد مستخدم ليخت
 مزدوجتين داخل قيمة "sql" في JSON دون تهريبها (\"), أو يُقطع الرد بسقف
 التوكنات. المعالجة على مستويين:
   ١) طلبات الخطة (tell_story / answer_question) تُرسَل بـ json_mode=True
-     وسقف max_output_tokens=AI_PLAN_MAX_OUTPUT_TOKENS (config.py) —
-     المحركات التي لا تدعم الوضع تتجاهله بصمت (راجع ai/base_engine.py).
+     وسقف max_output_tokens (AI_PLAN_MAX_OUTPUT_TOKENS للسحابي، وللمحلي
+     OLLAMA_NUM_PREDICT_PLAN) — المحركات التي لا تدعم الوضع تتجاهله بصمت
+     (راجع ai/base_engine.py).
   ٢) _parse_story_queries متسامحة: json.loads ثم repair_truncated_json
      (للرد المقطوع) ثم استخراج أزواج title/sql بـ regex (للاقتباسات غير
      المهرَّبة). لا تغيير في شكل المخرجات.
      كما تحذف الاستعلامات المكررة (نفس الـ SQL بعد توحيد المسافات
      وحالة الأحرف) لأن النماذج الصغيرة تكرر أحياناً نفس الاستعلام عدة
      مرات في الخطة، فيُهدر تنفيذاً ويضلّل مرحلة كتابة الإجابة.
+
+🆕 وضع Ollama الخفيف (lite) — الربط (المرحلة 3):
+---------------------------------------------------
+lite = المحرك OllamaEngine (_is_local()). النماذج المحلية الصغيرة
+(num_ctx≈4096) تهلوس مع الـ prompts الطويلة والحرارة العالية، لذلك مع Ollama فقط:
+  - _make_builder: يُقلَّص الـ schema والعلاقات (ai/lite_context.select_schema
+    + filter_relations)، وتُؤسَّس قيم السؤال في بيانات الأعمدة التصنيفية
+    (ground_values؛ القراءة عبر QueryEngine.get_table فترى بيانات اللوحة
+    بعد فلاترها)، ويُنشأ PromptBuilder(lite=True, num_ctx=محرك, grounded=...).
+    فشل بناء السياق المقلَّص يُسجَّل ويرجع للـ schema الكامل (بلا كسر).
+  - الحرارة: _plan_temperature (SQL/الخطة/تصحيح SQL/بدائل القيم) =
+    AI_PLAN_TEMPERATURE؛ _answer_temperature (إجابة/سرد/ملخص) =
+    min(حرارة المشروع, AI_ANSWER_TEMPERATURE_MAX). مع ثابت seed في
+    ai/ollama.py تعطي نفس الـ prompt نفس الناتج. السحابي يبقى على حرارة
+    المشروع (ما عدا بدائل القيم التي بقيت min(حرارة المشروع, 0.2) كما كانت).
+  - سقوف الرد: OLLAMA_NUM_PREDICT_SQL/PLAN/ANSWER/SUMMARY بدل 2048/4096،
+    وعدد استعلامات الخطة OLLAMA_QA_MAX_QUERIES/OLLAMA_STORY_MAX_QUERIES.
+  - نافذة الذاكرة (_qa_window): OLLAMA_HISTORY_QUESTIONS (آخر سؤال فقط)
+    بدل QA_HISTORY_TURNS.
+  - إعادة محاولة SQL فاشل: prompt قصير جديد (builder.build_error_retry
+    مع question) بدل الأصلي + ERROR CONTEXT؛ وفشل تحليل الخطة kind="plan".
+  - سياق المعرفة يُبنى بسقف OLLAMA_KNOWLEDGE_MAX_CHARS ولجداول الـ schema
+    المقلَّص فقط (للـ SQL والخطة).
+
+🆕 فحص القيم قبل التنفيذ (كل المحركات — SQL_PREVALIDATE_VALUES):
+-------------------------------------------------------------------
+_prevalidate_values يمرّر كل SQL (من ask، ومن كل استعلام في خطة QA/Story بما
+فيه SQL المُعاد من AI بعد خطأ) إلى ValueResolver (بلا AI) قبل qe.run:
+  - auto_fixed → يُنفَّذ الـ SQL المصحَّح.
+  - needs_choice/not_found وغير تفاعلي (لوحات المعلومات، وخطط QA/Story) →
+    أفضل مرشح لكل عنصر بدرجة ≥ VALUE_AUTOPICK_MIN_SCORE يُختار تلقائياً
+    (ValueResolver.apply_choices على العناصر المحسومة فقط)، والبقية تُترك.
+  - تفاعلي (ask مع resolve_values=True، أي صفحة المحادثة) → auto_fixed فقط،
+    ويبقى مسار value_resolution بعد النتيجة الفارغة لعرض الاختيار للمستخدم.
+كل التصحيحات تُضاف إلى value_fixes (وتُدمج مع تصحيحات ما بعد النتيجة
+الفارغة). ⚠️ SQL المصحَّح هو الذي يُعاد في "sql" فيُحفظ كـ base_sql لخلية لوحة
+(لو لم يكن لها base_sql بعد). أي استثناء يُسجَّل ولا يكسر العملية.
+
+🆕 تصحيح أسماء الأعمدة من الـ Schema (_try_schema_column_fix):
+-------------------------------------------------------------------
+نفس قواعد الثقة في core/query_engine._try_auto_fix_column: أفضل مرشح بنسبة
+SequenceMatcher (≥ 0.8) لا أول مقبول، تعادل مرشحين → لا تصحيح، الاحتواء
+(≥ 3 أحرف) يُقبل لمرشح وحيد فقط، والاستبدال على أجزاء الكود فقط (لا يمس
+النصوص الحرفية '...').
+
+🆕 توقيت تحديث الملخص (summarize_qa_memory(history=...)):
+-----------------------------------------------------------
+ما دام السؤال لا يزال داخل نافذة الذاكرة (_qa_window) فلا حاجة لتلخيصه.
+عند تمرير كل الأدوار (بما فيها الأخير) يُلخَّص فقط الدور الذي خرج لتوّه من
+النافذة (الفهرس n − W − 1)؛ وقبل أن يخرج أي دور يُرجع {"skipped": True}
+بلا استدعاء AI. Ollama (W=1): يتخطى بعد الجواب الأول ويدمج الدور الأول بعد
+الثاني. السحابي (W=10): يتخطى حتى الجواب الحادي عشر.
 """
 
 from core.logger_config import trace_calls
@@ -107,8 +160,9 @@ from ai.gemini                    import GeminiEngine
 from ai.ollama                    import OllamaEngine
 from ai.openai_compatible_engine  import OpenAICompatibleEngine, get_registry_entry
 from ai.prompt_builder            import PromptBuilder
+from ai.lite_context              import select_schema, filter_relations, ground_values
 from core.project_db              import ProjectDB
-from core.query_engine            import QueryEngine
+from core.query_engine            import QueryEngine, _STRING_LITERAL_SPLIT
 from core.dashboard_views import DashboardViews
 from core.value_resolver import ValueResolver, build_variants_prompt, parse_variants_response
 from core.knowledge_manager import KnowledgeManager
@@ -116,6 +170,11 @@ from config import (
     OLLAMA_DEFAULT_URL, OLLAMA_TIMEOUT_SECONDS, STORY_SAMPLE_ROWS_IN_PROMPT, AI_RETRY_DELAY_SECONDS,
     STORY_TIMEOUT_SECONDS, STORY_MAX_QUERIES, QA_MAX_QUERIES, QA_HISTORY_TURNS,
     QA_SUMMARY_MAX_CHARS, AI_PLAN_MAX_OUTPUT_TOKENS, AI_JSON_MODE_ENABLED,
+    AI_PLAN_TEMPERATURE, AI_ANSWER_TEMPERATURE_MAX,
+    OLLAMA_NUM_PREDICT_SQL, OLLAMA_NUM_PREDICT_PLAN, OLLAMA_NUM_PREDICT_ANSWER,
+    OLLAMA_NUM_PREDICT_SUMMARY, OLLAMA_QA_MAX_QUERIES, OLLAMA_STORY_MAX_QUERIES,
+    OLLAMA_HISTORY_QUESTIONS, OLLAMA_SUMMARY_MAX_CHARS, OLLAMA_KNOWLEDGE_MAX_CHARS,
+    SQL_PREVALIDATE_VALUES, VALUE_AUTOPICK_MIN_SCORE,
 )
 
 logger = logging.getLogger(__name__)
@@ -136,7 +195,10 @@ _HINT_MAX_CANDIDATES = 5
 # مع أعمدة الـ Schema الفعلية هنا بعد توحيد الإملاء العربي (ه/ة، أ/ا...).
 _MISSING_COL_NAMED_RE = re.compile(r'does not have a column named "([^"]+)"', re.IGNORECASE)
 _AR_NORMALIZE = str.maketrans({"ة": "ه", "أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ؤ": "و", "ئ": "ي"})
-_SCHEMA_FIX_MIN_RATIO = 0.85
+# 🆕 نفس قواعد الثقة في core/query_engine (راجع توثيق الوحدة)
+_SCHEMA_FIX_MIN_RATIO = 0.8
+_SCHEMA_FIX_TIE_EPS = 1e-9
+_SCHEMA_FIX_CONTAIN_MIN_LEN = 3
 _MAX_SCHEMA_FIX_STEPS = 3
 
 # 🆕 استخراج احتياطي لأزواج title/sql من رد خطة JSON غير صالح
@@ -176,12 +238,25 @@ def _is_effectively_empty(df) -> bool:
 
 
 @trace_calls
+def _parse_num_ctx(raw) -> Optional[int]:
+    """ollama_num_ctx من إعدادات المشروع: رقم موجب → int، وأي شيء آخر (None/""/نص) → None = تلقائي."""
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+@trace_calls
 def get_engine(
     engine_name: str,
     api_key    : str = "",
     model      : str = "",
     timeout    : int = 30,
     ollama_url : str = OLLAMA_DEFAULT_URL,
+    num_ctx    : Optional[int] = None,
 ) -> Optional[BaseEngine]:
     """
     إرجاع محرك AI بناءً على الاسم.
@@ -190,12 +265,15 @@ def get_engine(
     OpenAICompatibleEngine — يشمل هذا "groq" و"openrouter" حالياً،
     وأي محرك يُضاف مستقبلاً للسجل بدون تعديل هذه الدالة.
     يرجع None لو الاسم غير معروف في أي من المسارين.
+
+    num_ctx (🆕): نافذة سياق Ollama من إعداد المشروع ollama_num_ctx؛ None =
+    تلقائي (4096، و6144 لنماذج 3b). تُتجاهل للمحركات السحابية.
     """
     name = engine_name.lower().strip()
     if name == "gemini":
         return GeminiEngine(api_key=api_key, model=model, timeout=timeout)
     if name == "ollama":
-        return OllamaEngine(base_url=ollama_url, model=model, timeout=timeout)
+        return OllamaEngine(base_url=ollama_url, model=model, timeout=timeout, num_ctx=num_ctx)
 
     entry = get_registry_entry(name)
     if entry:
@@ -260,6 +338,108 @@ class AIManager:
         self.qe          = QueryEngine(db)
 
     # ──────────────────────────────────────────────────────────
+    #  🆕 وضع Ollama المحلي: مساعدات الحرارة والسقوف والنافذة
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def _is_local(self) -> bool:
+        """lite = المحرك OllamaEngine (راجع توثيق الوحدة)."""
+        return isinstance(self.engine, OllamaEngine)
+
+    @trace_calls
+    def _plan_temperature(self) -> float:
+        """حرارة SQL/الخطة/تصحيح SQL: محلي → AI_PLAN_TEMPERATURE (إن لم تكن None)، وإلا حرارة المشروع."""
+        if self._is_local() and AI_PLAN_TEMPERATURE is not None:
+            return AI_PLAN_TEMPERATURE
+        return self.temperature
+
+    @trace_calls
+    def _answer_temperature(self) -> float:
+        """حرارة الإجابة/السرد/الملخص: محلي → min(حرارة المشروع, السقف)، وإلا حرارة المشروع."""
+        if self._is_local() and AI_ANSWER_TEMPERATURE_MAX is not None:
+            return min(self.temperature, AI_ANSWER_TEMPERATURE_MAX)
+        return self.temperature
+
+    @trace_calls
+    def _qa_window(self) -> int:
+        """عدد الأسئلة الأخيرة في نافذة الذاكرة: محلي → OLLAMA_HISTORY_QUESTIONS، وسحابي → QA_HISTORY_TURNS."""
+        return OLLAMA_HISTORY_QUESTIONS if self._is_local() else QA_HISTORY_TURNS
+
+    @trace_calls
+    def _sql_send_kwargs(self) -> dict:
+        """معاملات send لطلب SQL واحد: سقف الرد لـ Ollama فقط (السحابي بلا تغيير)."""
+        return {"max_output_tokens": OLLAMA_NUM_PREDICT_SQL} if self._is_local() else {}
+
+    @trace_calls
+    def _answer_send_kwargs(self) -> dict:
+        """معاملات send للإجابة/السرد: سقف الرد لـ Ollama فقط."""
+        return {"max_output_tokens": OLLAMA_NUM_PREDICT_ANSWER} if self._is_local() else {}
+
+    @trace_calls
+    def _qa_max_queries(self) -> int:
+        return OLLAMA_QA_MAX_QUERIES if self._is_local() else QA_MAX_QUERIES
+
+    @trace_calls
+    def _story_max_queries(self) -> int:
+        return OLLAMA_STORY_MAX_QUERIES if self._is_local() else STORY_MAX_QUERIES
+
+    @trace_calls
+    def _num_ctx(self) -> Optional[int]:
+        return getattr(self.engine, "num_ctx", None)
+
+    @trace_calls
+    def _knowledge_profile(self) -> Optional[dict]:
+        """معرفة المشروع (مرادفات/أدوار) لاختيار الجداول والأعمدة؛ None لو معطَّلة أو فشلت."""
+        try:
+            if not self.db.get_settings().get("use_knowledge", True):
+                return None
+            km = KnowledgeManager(self.db)
+            return {"semantic": km.get_semantic(), "profile": km.get_profile()}
+        except Exception as e:
+            logger.debug("knowledge profile skipped: %s", e)
+            return None
+
+    @trace_calls
+    def _lite_context(self, question: str, schema: dict, relations: list,
+                      dashboard_id: Optional[str] = None) -> tuple:
+        """
+        (schema_مقلَّص, علاقات_مقلَّصة, قيم_مؤسَّسة) لمسار lite. فشل أي جزء
+        يُسجَّل ويرجع للـ schema الكامل بلا تأريض — لا يكسر العملية.
+        """
+        try:
+            sub = select_schema(schema, question, relations, self._knowledge_profile())
+            rels = filter_relations(relations, sub)
+            grounded = ground_values(
+                question,
+                lambda alias: self.qe.get_table(alias, dashboard_id),
+                list(sub),
+                db_path=self.db.db_path,
+                scope=dashboard_id or "",
+            )
+            return sub, rels, grounded
+        except Exception as e:
+            logger.warning("Lite context failed — using the full schema: %s", e)
+            return schema, relations, {}
+
+    @trace_calls
+    def _make_builder(self, question: str, schema: dict, relations: list,
+                      ai_rules: Optional[str], dashboard_id: Optional[str] = None) -> PromptBuilder:
+        """PromptBuilder للمحرك الحالي: عادي للسحابي، وlite مقلَّص ومؤسَّس لـ Ollama."""
+        if not self._is_local():
+            return PromptBuilder(schema=schema, relations=relations, ai_rules=ai_rules)
+        sub, rels, grounded = self._lite_context(question, schema, relations, dashboard_id)
+        return PromptBuilder(
+            schema=sub, relations=rels, ai_rules=ai_rules,
+            lite=True, num_ctx=self._num_ctx(), grounded=grounded,
+        )
+
+    @staticmethod
+    @trace_calls
+    def _kn_schema(builder: PromptBuilder, schema: dict) -> dict:
+        """schema سياق المعرفة لـ SQL/الخطة: المقلَّص في lite (لا جداول لا تلزم)، وإلا الكامل."""
+        return builder.schema if builder.lite else schema
+
+    # ──────────────────────────────────────────────────────────
     #  ميزانية الوقت الإجمالية
     # ──────────────────────────────────────────────────────────
 
@@ -279,8 +459,10 @@ class AIManager:
                            dashboard_id: Optional[str] = None) -> Optional[str]:
         """سياق معرفة المشروع للـ prompt (None بصمت عند غيابه أو أي فشل)."""
         try:
-            return KnowledgeManager(self.db).build_context(
-                question, schema, mode=mode, filtered=bool(dashboard_id)) or None
+            kwargs = {"mode": mode, "filtered": bool(dashboard_id)}
+            if self._is_local():
+                kwargs["max_chars"] = OLLAMA_KNOWLEDGE_MAX_CHARS
+            return KnowledgeManager(self.db).build_context(question, schema, **kwargs) or None
         except Exception as e:
             logger.debug("knowledge context skipped: %s", e)
             return None
@@ -288,12 +470,13 @@ class AIManager:
     @trace_calls
     def _send_plan(self, prompt: str) -> dict:
         """
-        🆕 إرسال طلب "خطة استعلامات" (JSON): سقف رد أكبر + وضع JSON الأصلي
-        للمحرك لو يدعمه. المحرك الذي لا يدعم json_mode يتجاهله بصمت.
+        🆕 إرسال طلب "خطة استعلامات" (JSON): حرارة الخطة، سقف رد (أكبر للسحابي،
+        OLLAMA_NUM_PREDICT_PLAN لـ Ollama) + وضع JSON الأصلي للمحرك لو يدعمه.
+        المحرك الذي لا يدعم json_mode يتجاهله بصمت.
         """
         return self.engine.send(
-            prompt, self.temperature,
-            max_output_tokens=AI_PLAN_MAX_OUTPUT_TOKENS,
+            prompt, self._plan_temperature(),
+            max_output_tokens=OLLAMA_NUM_PREDICT_PLAN if self._is_local() else AI_PLAN_MAX_OUTPUT_TOKENS,
             json_mode=AI_JSON_MODE_ENABLED,
         )
 
@@ -319,8 +502,12 @@ class AIManager:
                  الاصطناعي إطلاقاً ولا تظهر في الـ SQL؛ هو يكتب WHERE فقط
                  لشروط ذكرها المستخدم في سؤال الخلية نفسه.
 
-        resolve_values: 🆕 تفعيل Smart Value Resolver عندما ينجح التنفيذ
-                 وتكون النتيجة فارغة فعلياً (راجع توثيق الوحدة). الافتراضي False.
+        resolve_values: 🆕 وضع التفاعل مع Smart Value Resolver. True (صفحة
+                 المحادثة): فحص القيم قبل التنفيذ يطبّق التصحيح المؤكد فقط،
+                 وتبقى النتيجة الفارغة تمر بالـ Resolver لعرض الاختيار على
+                 المستخدم (راجع توثيق الوحدة). False (الافتراضي، لوحات
+                 المعلومات): بلا مسار value_resolution، لكن فحص القيم قبل
+                 التنفيذ يختار تلقائياً أفضل مرشح بدرجة >= VALUE_AUTOPICK_MIN_SCORE.
 
         يرجع:
         {
@@ -329,7 +516,7 @@ class AIManager:
             "df"         : DataFrame,          ← عند النجاح
             "rows"       : N,
             "tries"      : عدد المحاولات الفعلي,
-            "value_fixes"     : [...]  ← (اختياري) قيم صُحّحت تلقائياً,
+            "value_fixes"     : [...]  ← (اختياري) قيم صُحّحت تلقائياً (قبل التنفيذ و/أو بعد نتيجة فارغة),
             "value_resolution": {...}  ← (اختياري) اقتراحات تنتظر اختيار المستخدم,
             "error"      : "...",              ← عند الفشل
             "error_type" : "auth"|"rate_limit"|"transient"|"other",
@@ -349,14 +536,11 @@ class AIManager:
                 "tries": 0,
             }
 
-        builder = PromptBuilder(
-            schema    = schema,
-            relations = relations,
-            ai_rules  = ai_rules,
-        )
+        builder = self._make_builder(question, schema, relations, ai_rules, dashboard_id)
         prompt = builder.build(
             question, result_type,
-            knowledge_context=self._knowledge_context(question, schema, "sql", dashboard_id),
+            knowledge_context=self._knowledge_context(
+                question, self._kn_schema(builder, schema), "sql", dashboard_id),
         )
         # نحتفظ بالـ prompt الأساسي؛ كل محاولة تصحيح تبدأ منه ولا تراكم
         # رسائل الأخطاء السابقة داخل سياق يتضخم مع كل محاولة.
@@ -371,7 +555,7 @@ class AIManager:
         for attempt in range(1, self.max_tries + 1):
             logger.info("AI attempt %d/%d", attempt, self.max_tries)
 
-            send_result = self.engine.send(prompt, self.temperature)
+            send_result = self.engine.send(prompt, self._plan_temperature(), **self._sql_send_kwargs())
             if not send_result["ok"]:
                 last_error = send_result["error"]
                 last_error_type = send_result.get("error_type")
@@ -415,13 +599,19 @@ class AIManager:
                 if attempt < self.max_tries:
                     prompt = builder.build_error_retry(
                         original_prompt=base_prompt,
-                        failed_sql=send_result.get("text", "")[:4000],
+                        failed_sql=send_result.get("text", "")[:(800 if builder.lite else 4000)],
                         error_message=last_error,
+                        question=question,
                     )
                 continue
 
             last_sql = extract_result["sql"]
             logger.info("SQL extracted (attempt %d): %s...", attempt, last_sql[:60])
+
+            # 🆕 فحص القيم النصية قبل التنفيذ (راجع توثيق الوحدة)
+            last_sql, pre_fixes = self._prevalidate_values(
+                last_sql, dashboard_id, interactive=resolve_values,
+            )
 
             # الفلترة تحدث في طبقة البيانات (views اللوحة) وليس في الـ SQL.
             run_result = self.qe.run(last_sql, dashboard_id=dashboard_id)
@@ -439,6 +629,8 @@ class AIManager:
                     "tries"     : attempt,
                     "auto_fixes": run_result.get("auto_fixes"),
                 }
+                if pre_fixes:
+                    result["value_fixes"] = list(pre_fixes)
                 # 🆕 نجاح التنفيذ بنتيجة فارغة فعلياً (0 صف، أو تجميع كله NULL/صفر
                 # — وليس خطأ SQL) → Smart Value Resolver
                 if resolve_values and _is_effectively_empty(run_result["df"]):
@@ -454,6 +646,7 @@ class AIManager:
                     original_prompt = base_prompt,
                     failed_sql      = last_sql,
                     error_message   = last_error,
+                    question        = question,
                 )
 
         logger.error("All attempts failed (%d/%d). Last error: %s", attempt, self.max_tries, last_error)
@@ -468,16 +661,17 @@ class AIManager:
         return result
 
     # ──────────────────────────────────────────────────────────
-    #  🆕 Smart Value Resolver — التكامل مع ask()
+    #  Smart Value Resolver — التكامل مع ask()
     # ──────────────────────────────────────────────────────────
 
     @trace_calls
     def _resolver_table_loader(self, dashboard_id: Optional[str] = None):
         """
         دالة تحميل الجداول التي يستهلكها ValueResolver: تقرأ الجدول بنفس
-        الطريقة التي يراه بها QueryEngine (views اللوحة إن وُجد
-        dashboard_id)، وتقتصر على جداول المشروع الفعلية فقط — أي اسم
-        آخر وارد في SQL (عمود، CTE...) يُرجع None دون أي قراءة أو لوج خطأ.
+        الطريقة التي يراه بها QueryEngine (QueryEngine.get_table: الكاش +
+        views اللوحة إن وُجد dashboard_id)، وتقتصر على جداول المشروع الفعلية
+        فقط — أي اسم آخر وارد في SQL (عمود، CTE...) يُرجع None دون أي قراءة
+        أو لوج خطأ. الـ DataFrame المُعاد مشترك مع الكاش (الـ Resolver يقرأ فقط).
         """
         aliases = {f["table_alias"].lower(): f["table_alias"] for f in self.db.get_files()}
 
@@ -486,7 +680,7 @@ class AIManager:
             real = aliases.get(str(name).lower())
             if real is None:
                 return None
-            return self.qe.views.read_table(real, dashboard_id)
+            return self.qe.get_table(real, dashboard_id)
 
         return loader
 
@@ -497,15 +691,71 @@ class AIManager:
         قصير بلا إعادة محاولة: الفشل غير مؤثر (يبقى الـ Resolver على
         نتائجه المحلية). يُرسَل فقط النص المطلوب واسم الجدول/العمود وبضع
         قيم نموذجية — راجع core.value_resolver.build_variants_prompt.
+
+        الحرارة: محلي → حرارة الخطة (حتمية)؛ السحابي بلا تغيير: min(حرارة المشروع, 0.2).
         """
         prompt = build_variants_prompt(wanted, table, column, samples)
-        r = self.engine.send(
-            prompt, min(self.temperature, 0.2), timeout_override=self.story_timeout,
-        )
+        temperature = self._plan_temperature() if self._is_local() else min(self.temperature, 0.2)
+        r = self.engine.send(prompt, temperature, timeout_override=self.story_timeout)
         if not r["ok"]:
             logger.warning("Value variants request failed: %s", r.get("error"))
             return []
         return parse_variants_response(r["text"])
+
+    @trace_calls
+    def _prevalidate_values(
+        self, sql: str, dashboard_id: Optional[str] = None, interactive: bool = False,
+    ) -> tuple:
+        """
+        🆕 فحص القيم النصية في SQL قبل تنفيذه (كل المحركات؛ يُعطَّل بـ
+        config.SQL_PREVALIDATE_VALUES). يستدعي ValueResolver بلا AI
+        (variant_provider=None) — وهو لا يقترح إلا لشرط نصي على عمود
+        تصنيفي لا تطابق قيمته أي صف في عمودها (راجع core/value_resolver).
+
+        - auto_fixed → يرجع SQL المصحَّح.
+        - needs_choice/not_found:
+            • interactive → لا تغيير (يُترك مسار value_resolution بعد النتيجة).
+            • غير تفاعلي → لكل عنصر أفضل مرشح بدرجة >= VALUE_AUTOPICK_MIN_SCORE
+              (أو المختار تلقائياً أصلاً) يُطبَّق عبر ValueResolver.apply_choices
+              على العناصر المحسومة فقط؛ والبقية تُترك كما هي.
+        لا يرمي استثناءً أبداً: أي خلل يُسجَّل ويُرجَع الـ SQL كما هو.
+
+        يرجع (sql, fixes) — fixes: [{"table","column","from","to"}].
+        """
+        if not SQL_PREVALIDATE_VALUES or not sql:
+            return sql, []
+        try:
+            resolver = ValueResolver(self._resolver_table_loader(dashboard_id), None)
+            res = resolver.resolve(sql)
+            status = res["status"]
+
+            if status == "auto_fixed":
+                logger.info("Values pre-validated (auto-fixed): %s", res["fixes"])
+                return res["sql"], list(res["fixes"])
+            if interactive or status not in ("needs_choice", "not_found"):
+                return sql, []
+
+            decided, choices = [], {}
+            for item in res["items"]:
+                value = item.get("chosen")
+                cands = item.get("candidates") or []
+                if not value and cands and cands[0]["score"] >= VALUE_AUTOPICK_MIN_SCORE:
+                    value = cands[0]["value"]
+                if value:
+                    decided.append(item)
+                    choices[item["id"]] = value
+            if not decided:
+                return sql, []
+
+            applied = ValueResolver.apply_choices(sql, decided, choices)
+            if not applied["ok"]:
+                logger.warning("Values pre-validation apply failed: %s", applied["error"])
+                return sql, []
+            logger.info("Values pre-validated (auto-picked): %s", applied["fixes"])
+            return applied["sql"], list(applied["fixes"])
+        except Exception as e:
+            logger.warning("Values pre-validation failed (ignored): %s", e)
+            return sql, []
 
     @trace_calls
     def _resolve_zero_rows(self, result: dict, dashboard_id: Optional[str] = None) -> dict:
@@ -528,7 +778,7 @@ class AIManager:
                         "sql": rerun.get("sql", res["sql"]),
                         "df": rerun["df"],
                         "rows": rerun["rows"],
-                        "value_fixes": res["fixes"],
+                        "value_fixes": list(result.get("value_fixes") or []) + list(res["fixes"]),
                     })
                 else:
                     logger.warning("Re-run after value auto-fix failed: %s", rerun["error"])
@@ -573,7 +823,7 @@ class AIManager:
         ValueResolver. على عكس ask() لا يوجد مستخدم ليختار وسط خطة
         متعددة الاستعلامات، لذا:
           - تصحيح مؤكد → إعادة تنفيذ الـ SQL المصحَّح واستبدال النتيجة
-            وإضافة "value_fixes".
+            وإضافة "value_fixes" (تُدمج مع تصحيحات ما قبل التنفيذ).
           - غير ذلك → لا استبدال؛ تُضاف "value_hint" نصية بأقرب القيم
             الموجودة لتصل إلى مرحلة كتابة الإجابة.
         لا ترمي استثناءً أبداً: أي خلل يُسجَّل وتُرجع النتيجة كما هي.
@@ -593,7 +843,7 @@ class AIManager:
                         "sql": rerun.get("sql", res["sql"]),
                         "df": rerun["df"],
                         "rows": rerun["rows"],
-                        "value_fixes": res["fixes"],
+                        "value_fixes": list(out.get("value_fixes") or []) + list(res["fixes"]),
                     })
                 else:
                     logger.warning("Re-run after planned value auto-fix failed: %s", rerun["error"])
@@ -700,15 +950,18 @@ class AIManager:
         generated_plan = False
         tries = 0
         queries_plan = base_queries
+        relations = self.db.get_relations()
+        # الـ builder يُبنى مرة واحدة: للخطة (لو وُلِّدت الآن) ولتصحيح SQL الفاشل
+        builder = None
 
         # ── المرحلة ١: خطة الاستعلامات (تُتخطّى لو base_queries مُمرَّرة) ──
         if not queries_plan:
             generated_plan = True
-            relations = self.db.get_relations()
-            builder = PromptBuilder(schema=schema, relations=relations, ai_rules=ai_rules)
+            builder = self._make_builder(question, schema, relations, ai_rules, dashboard_id)
             prompt = builder.build_story_plan(
                 question,
-                knowledge_context=self._knowledge_context(question, schema, "sql", dashboard_id),
+                knowledge_context=self._knowledge_context(
+                    question, self._kn_schema(builder, schema), "sql", dashboard_id),
             )
 
             last_error = ""
@@ -733,7 +986,9 @@ class AIManager:
                         continue
                     break
 
-                parsed = self._parse_story_queries(send_result["text"])
+                parsed = self._parse_story_queries(
+                    send_result["text"], max_queries=self._story_max_queries(),
+                )
                 if not parsed["ok"]:
                     last_error = parsed["error"]
                     last_error_type = None
@@ -746,6 +1001,8 @@ class AIManager:
                             original_prompt=prompt,
                             failed_sql=send_result["text"][:800],
                             error_message=last_error,
+                            question=question,
+                            kind="plan",
                         )
                         continue
                     break
@@ -767,8 +1024,8 @@ class AIManager:
         all_value_fixes = []
         # 🆕 تصحيح موحّد للاستعلامات الفاشلة (راجع _run_planned_query). تصحيح AI
         # فقط لخطة وُلِّدت الآن، لا لـ base_sql محفوظ لخلية لوحة.
-        fix_builder = PromptBuilder(
-            schema=schema, relations=self.db.get_relations(), ai_rules=ai_rules,
+        fix_builder = builder or PromptBuilder(
+            schema=schema, relations=relations, ai_rules=ai_rules,
         )
         for q in queries_plan:
             sql = str(q.get("sql", "")).strip()
@@ -814,7 +1071,10 @@ class AIManager:
         successful = [e for e in executed if e["ok"]]
 
         # ── المرحلة ٣: السرد النصي المبني على كل نتائج الاستعلامات الناجحة ──
-        story_builder = PromptBuilder(schema={}, relations=[], ai_rules=ai_rules)
+        story_builder = PromptBuilder(
+            schema={}, relations=[], ai_rules=ai_rules,
+            lite=self._is_local(), num_ctx=self._num_ctx(),
+        )
         story_prompt = story_builder.build_story_multi(
             question,
             [{"title": e["title"], "df": e["df"]} for e in successful],
@@ -826,7 +1086,8 @@ class AIManager:
         for attempt in range(1, self.max_tries + 1):
             tries = attempt
             send_result = self.engine.send(
-                story_prompt, self.temperature, timeout_override=self.story_timeout,
+                story_prompt, self._answer_temperature(), timeout_override=self.story_timeout,
+                **self._answer_send_kwargs(),
             )
             if send_result["ok"]:
                 break
@@ -902,14 +1163,17 @@ class AIManager:
     def _try_schema_column_fix(self, sql: str, error_msg: str, schema: dict) -> Optional[str]:
         """
         تصحيح تلقائي (بدون AI) لاسم عمود غير موجود، بمطابقته مع أعمدة
-        الـ Schema الفعلية. يغطي رسائل DuckDB التي لا تحمل Candidate
-        bindings (مثل: Table "t1" does not have a column named "الحالة")
-        فلا يلتقطها تصحيح QueryEngine.
+        الـ Schema الفعلية (الكاملة، لا المقلَّصة). يغطي رسائل DuckDB التي لا
+        تحمل Candidate bindings (مثل: Table "t1" does not have a column named
+        "الحالة") فلا يلتقطها تصحيح QueryEngine.
 
-        الثقة: مطابقة تامة بعد توحيد الإملاء (الحالة ← الحاله) لعمود وحيد،
-        أو تشابه عالٍ (>= _SCHEMA_FIX_MIN_RATIO) بأفضل مرشح غير متعادل مع
-        غيره — وإلا لا تصحيح (نتيجة خاطئة بصمت أخطر من فشل واضح يُصحَّح
-        عبر AI). يرجع SQL مُصحَّحاً أو None.
+        🆕 نفس قواعد الثقة في core/query_engine._try_auto_fix_column:
+          ١) أفضل مرشح بنسبة SequenceMatcher (بعد توحيد الإملاء العربي) بحد
+             أدنى _SCHEMA_FIX_MIN_RATIO (0.8)؛ تعادل أعلى مرشحين → لا تصحيح.
+          ٢) لا مرشح بنسبة كافية: الاحتواء (طول كل اسم ≥ 3) يُقبل فقط إن طابق
+             عموداً واحداً بلا منافس.
+        الاستبدال على أجزاء كود الـ SQL فقط — النصوص الحرفية '...' لا تُمس.
+        يرجع SQL مُصحَّحاً أو None.
         """
         match = _MISSING_COL_NAMED_RE.search(error_msg or "")
         if not match:
@@ -921,29 +1185,47 @@ class AIManager:
             return None
 
         wrong_norm = self._norm_col(wrong)
-        exact = sorted({c for c in all_cols if self._norm_col(c) == wrong_norm})
-        if len(exact) == 1:
-            best = exact[0]
-        else:
-            scored = sorted(
-                ((SequenceMatcher(None, wrong_norm, self._norm_col(c)).ratio(), c) for c in all_cols),
-                reverse=True,
-            )
-            if not scored or scored[0][0] < _SCHEMA_FIX_MIN_RATIO:
+        scored = [
+            (SequenceMatcher(None, wrong_norm, self._norm_col(c)).ratio(), c)
+            for c in sorted(all_cols)
+        ]
+        strong = sorted((s for s in scored if s[0] >= _SCHEMA_FIX_MIN_RATIO), key=lambda s: -s[0])
+        if strong:
+            if len(strong) > 1 and abs(strong[0][0] - strong[1][0]) < _SCHEMA_FIX_TIE_EPS:
+                logger.info(
+                    "Schema column auto-fix skipped for '%s': tie between '%s' and '%s'",
+                    wrong, strong[0][1], strong[1][1],
+                )
                 return None
-            if len(scored) > 1 and scored[1][0] == scored[0][0]:
-                return None   # غامض: مرشحان متساويان
-            best = scored[0][1]
+            best = strong[0][1]
+        else:
+            contained = [
+                c for _, c in scored
+                if min(len(wrong_norm), len(self._norm_col(c))) >= _SCHEMA_FIX_CONTAIN_MIN_LEN
+                and (wrong_norm in self._norm_col(c) or self._norm_col(c) in wrong_norm)
+            ]
+            if len(contained) != 1:
+                return None
+            best = contained[0]
 
-        quoted = re.compile(r'"' + re.escape(wrong) + r'"')
-        unquoted = re.compile(r'(?<![\w"])' + re.escape(wrong) + r'(?![\w"])')
-        fixed = quoted.sub(f'"{best}"', sql)
-        fixed = unquoted.sub(f'"{best}"', fixed)
-        if fixed == sql:
+        # مرور واحد (alternation) على أجزاء الكود الزوجية فقط — الفردية نصوص حرفية '...'
+        pattern = re.compile(
+            r'"' + re.escape(wrong) + r'"'
+            r'|(?<!["\w])' + re.escape(wrong) + r'(?!["\w])'
+        )
+        replacement = '"' + best.replace('"', '""') + '"'
+        parts = _STRING_LITERAL_SPLIT.split(sql)
+        changed = False
+        for i in range(0, len(parts), 2):
+            new_seg, count = pattern.subn(lambda _m: replacement, parts[i])
+            if count:
+                parts[i] = new_seg
+                changed = True
+        if not changed:
             return None
 
         logger.info("Schema column auto-fix: '%s' -> '%s'", wrong, best)
-        return fixed
+        return "".join(parts)
 
     @trace_calls
     def _run_planned_query(
@@ -963,18 +1245,23 @@ class AIManager:
         """
         تنفيذ استعلام واحد من خطة (Story/Q&A) مع نفس مستويات التصحيح
         المستخدمة في ask():
+          ٠) 🆕 _prevalidate_values (غير تفاعلي): تصحيح القيم النصية قبل
+             التنفيذ — لكل SQL يُنفَّذ هنا، بما فيه SQL المُعاد من AI.
           ١) QueryEngine.run (يوحّد اقتباس المعرّفات ويصحّح أسماء الأعمدة
              تلقائياً من Candidate bindings).
           ٢) _try_schema_column_fix: تصحيح من الـ Schema (حتى
              _MAX_SCHEMA_FIX_STEPS مرات) — مجاني، لا يستهلك محاولة.
           ٣) لو بقي الخطأ وallow_ai_fix: يُعاد الـ SQL الخاطئ مع رسالة الخطأ
-             للـ AI عبر builder.build + build_error_retry، ثم يُنفَّذ
-             الناتج. العدد الكلي للتنفيذات = self.max_tries (مثل ask()).
+             للـ AI (lite: prompt قصير عبر builder.build_error_retry مع
+             question؛ السحابي: builder.build + build_error_retry كما كان)،
+             ثم يُنفَّذ الناتج. العدد الكلي للتنفيذات = self.max_tries (مثل ask()).
           ٤) 🆕 resolve_values: لو نجح التنفيذ وكانت النتيجة فارغة فعلياً
              (_is_effectively_empty: 0 صف أو تجميع كله NULL/صفر) تُعالَج
              القيم النصية غير المطابقة عبر _resolve_planned_zero_rows
              (تصحيح مؤكد أو value_hint). افتراضياً False (طبقتا المعرفة
              ب وج لا تحتاجانه).
+
+        schema: الـ Schema الكامل (لتصحيح أسماء الأعمدة) حتى في lite.
 
         يرجع: {"ok", "sql", "df", "rows", "ai_fixes"} عند النجاح
         (+ "value_fixes"/"value_hint" اختيارياً)، أو
@@ -986,9 +1273,12 @@ class AIManager:
         run = {"ok": False, "error": ""}
         base_prompt = None
         ai_fixes = 0
+        value_fixes: list = []
 
         for attempt in range(1, self.max_tries + 1):
             if current != executed_sql:
+                current, pre_fixes = self._prevalidate_values(current, dashboard_id, interactive=False)
+                value_fixes.extend(pre_fixes)
                 run = self.qe.run(current, dashboard_id=dashboard_id)
                 for _ in range(_MAX_SCHEMA_FIX_STEPS):
                     if run["ok"]:
@@ -1005,6 +1295,8 @@ class AIManager:
                     "ok": True, "sql": run.get("sql", current),
                     "df": run["df"], "rows": run["rows"], "ai_fixes": ai_fixes,
                 }
+                if value_fixes:
+                    out["value_fixes"] = list(value_fixes)
                 if resolve_values and _is_effectively_empty(run["df"]):
                     out = self._resolve_planned_zero_rows(out, out["sql"], dashboard_id)
                 return out
@@ -1019,14 +1311,23 @@ class AIManager:
                 logger.warning("Total wait budget exceeded — skipping AI fix for '%s'", title)
                 break
 
-            if base_prompt is None:
-                base_prompt = builder.build(f"{question}\n(الاستعلام المطلوب الآن: {title})")
-            retry_prompt = builder.build_error_retry(
-                original_prompt=base_prompt, failed_sql=current, error_message=run["error"],
-            )
+            question_now = f"{question}\n(الاستعلام المطلوب الآن: {title})"
+            if builder.lite:
+                retry_prompt = builder.build_error_retry(
+                    original_prompt="", failed_sql=current,
+                    error_message=run["error"], question=question_now,
+                )
+            else:
+                if base_prompt is None:
+                    base_prompt = builder.build(question_now)
+                retry_prompt = builder.build_error_retry(
+                    original_prompt=base_prompt, failed_sql=current, error_message=run["error"],
+                )
 
             send_result = self.engine.send(
-                retry_prompt, temperature if temperature is not None else self.temperature,
+                retry_prompt,
+                temperature if temperature is not None else self._plan_temperature(),
+                **self._sql_send_kwargs(),
             )
             if not send_result["ok"]:
                 logger.warning("AI fix send failed for '%s': %s", title, send_result["error"])
@@ -1053,7 +1354,7 @@ class AIManager:
         """
         تحليل رد AI (خطة الاستعلامات) كـ JSON، مع تقييد العدد بـ max_queries.
         الافتراضي STORY_MAX_QUERIES (سلوك Story Telling القديم بالضبط)؛
-        answer_question تمرّر QA_MAX_QUERIES.
+        answer_question تمرّر QA_MAX_QUERIES (أو OLLAMA_QA_MAX_QUERIES لـ Ollama).
 
         🆕 تحليل متسامح بثلاث مراحل (راجع توثيق الوحدة):
           ١) json.loads على أول '{' حتى آخر '}'.
@@ -1143,10 +1444,10 @@ class AIManager:
 
         answer_length: "short" | "long" (راجع config.QA_ANSWER_LENGTHS).
         history: [{"question": "...", "answer": "..."}] — يُقتطع هنا
-                 إلى آخر QA_HISTORY_TURNS عنصر فقط (config.py)؛ 0 =
-                 بدون ذاكرة.
+                 إلى آخر _qa_window() عنصر فقط (QA_HISTORY_TURNS للسحابي،
+                 OLLAMA_HISTORY_QUESTIONS لـ Ollama)؛ 0 = بدون ذاكرة.
         summary: 🆕 ملخص تراكمي (نص) لكل المحادثة السابقة — يُمرَّر لمرحلتي
-                 الخطة والإجابة ليحفظ ما سبق الأسئلة العشرة الأخيرة. داخلي
+                 الخطة والإجابة ليحفظ ما سبق نافذة الأسئلة الأخيرة. داخلي
                  بالكامل (لا يُعرض للمستخدم).
 
         سياسة الفشل: تفشل العملية فقط لو لم ينجح أي استعلام؛ لو نجح
@@ -1175,18 +1476,16 @@ class AIManager:
         if not schema:
             return {"ok": False, "error": "لا توجد جداول محملة في المشروع", "tries": 0}
 
-        history_turns = []
-        if QA_HISTORY_TURNS > 0 and history:
-            history_turns = list(history)[-QA_HISTORY_TURNS:]
+        window = self._qa_window()
+        history_turns = list(history)[-window:] if (window > 0 and history) else []
 
         relations = self.db.get_relations()
-        builder = PromptBuilder(schema=schema, relations=relations, ai_rules=ai_rules,
-                        lite=isinstance(self.engine, OllamaEngine))
+        builder = self._make_builder(question, schema, relations, ai_rules)
 
         # ── المرحلة ١: خطة الاستعلامات ──
         prompt = builder.build_qa_plan(
             question, history=history_turns, summary=summary,
-            knowledge_context=self._knowledge_context(question, schema, "sql"),
+            knowledge_context=self._knowledge_context(question, self._kn_schema(builder, schema), "sql"),
         )
         queries_plan = None
         tries = 0
@@ -1212,7 +1511,7 @@ class AIManager:
                     continue
                 break
 
-            parsed = self._parse_story_queries(send_result["text"], max_queries=QA_MAX_QUERIES)
+            parsed = self._parse_story_queries(send_result["text"], max_queries=self._qa_max_queries())
             if not parsed["ok"]:
                 last_error = parsed["error"]
                 last_error_type = None
@@ -1225,6 +1524,8 @@ class AIManager:
                         original_prompt=prompt,
                         failed_sql=send_result["text"][:800],
                         error_message=last_error,
+                        question=question,
+                        kind="plan",
                     )
                     continue
                 break
@@ -1244,9 +1545,10 @@ class AIManager:
         executed = []
         all_value_fixes = []
         value_notes = []
-        # 🆕 كل استعلام يمر عبر الدالة الموحّدة _run_planned_query: تصحيح تلقائي
-        # للأعمدة ثم إعادة الـ SQL الفاشل للـ AI (حتى self.max_tries) مثل ask()،
-        # ثم Value Resolver لو كانت النتيجة فارغة فعلياً (resolve_values=True).
+        # 🆕 كل استعلام يمر عبر الدالة الموحّدة _run_planned_query: فحص القيم قبل
+        # التنفيذ، تصحيح تلقائي للأعمدة ثم إعادة الـ SQL الفاشل للـ AI (حتى
+        # self.max_tries) مثل ask()، ثم Value Resolver لو كانت النتيجة فارغة
+        # فعلياً (resolve_values=True).
         for q in queries_plan:
             sql = str(q.get("sql", "")).strip()
             title = str(q.get("title") or "بيانات").strip()
@@ -1285,7 +1587,7 @@ class AIManager:
                 "queries": executed,
             }
 
-        # ── المرحلة ٣: كتابة الإجابة (بيانات كاملة بلا اقتطاع) ──
+        # ── المرحلة ٣: كتابة الإجابة (بيانات كاملة بلا اقتطاع؛ lite: صفوف أقل + FACTS) ──
         answer_prompt = builder.build_qa_answer(
             question,
             [{"title": e["title"], "df": e["df"]} for e in successful],
@@ -1301,7 +1603,8 @@ class AIManager:
         for attempt in range(1, self.max_tries + 1):
             tries = attempt
             send_result = self.engine.send(
-                answer_prompt, self.temperature, timeout_override=self.story_timeout,
+                answer_prompt, self._answer_temperature(), timeout_override=self.story_timeout,
+                **self._answer_send_kwargs(),
             )
             if send_result["ok"]:
                 break
@@ -1354,35 +1657,59 @@ class AIManager:
     def summarize_qa_memory(
         self,
         old_summary: Optional[str],
-        question   : str,
-        answer     : str,
+        question   : Optional[str] = None,
+        answer     : Optional[str] = None,
+        history    : Optional[list] = None,
     ) -> dict:
         """
-        دمج الملخص التراكمي السابق مع آخر سؤال وجواب في ملخص محدَّث
-        (حد أقصى config.QA_SUMMARY_MAX_CHARS حرف) — استفسار AI منفصل
-        تماماً عن answer_question، يُستدعى من ui/chat.py بعد عرض نتيجة
-        السؤال الأخير ويُخزَّن ناتجه في session_state.
+        دمج الملخص التراكمي السابق مع سؤال وجواب في ملخص محدَّث (حد أقصى
+        config.QA_SUMMARY_MAX_CHARS حرف للسحابي، OLLAMA_SUMMARY_MAX_CHARS
+        لـ Ollama) — استفسار AI منفصل تماماً عن answer_question، يُستدعى من
+        ui/chat.py بعد عرض نتيجة السؤال الأخير ويُخزَّن ناتجه في session_state.
+
+        🆕 history (اختياري): قائمة كل أدوار الجلسة بما فيها الأخير
+        ([{"question","answer"}, ...]). عند تمريرها يُلخَّص فقط الدور الذي خرج
+        لتوّه من نافذة الذاكرة — فهرسه n − W − 1 (n = عدد الأدوار، W =
+        _qa_window()). لو الفهرس < 0 (لم يخرج دور بعد) يُرجَع
+        {"ok": True, "summary": old_summary or "", "skipped": True} بلا
+        استدعاء AI. عند history=None السلوك القديم: دمج question/answer
+        المُمرَّرين مباشرة.
 
         مهلة الاتصال = story_timeout، وعدد المحاولات محدود
         (_QA_SUMMARY_MAX_ATTEMPTS) حتى لا يُطيل الانتظار. الفشل لا يؤثر
         على أي إجابة: يُسجَّل في اللوج ويُرجع {"ok": False} فيبقى
         المستدعي على الملخص القديم دون تغيير.
 
-        يرجع: {"ok": True, "summary": "..."} أو {"ok": False, "error": "..."}
+        يرجع: {"ok": True, "summary": "..."[, "skipped": True]} أو {"ok": False, "error": "..."}
         """
+        if history is not None:
+            idx = len(history) - self._qa_window() - 1
+            if idx < 0:
+                return {"ok": True, "summary": old_summary or "", "skipped": True}
+            turn = history[idx] or {}
+            question = turn.get("question")
+            answer = turn.get("answer")
+
         question = (question or "").strip()
         answer = (answer or "").strip()
         if not question or not answer:
             return {"ok": False, "error": "لا يوجد سؤال/جواب لتلخيصه"}
 
-        builder = PromptBuilder(schema={}, relations=[], lite=isinstance(self.engine, OllamaEngine))
+        builder = PromptBuilder(
+            schema={}, relations=[], lite=self._is_local(), num_ctx=self._num_ctx(),
+        )
         prompt = builder.build_qa_summary(old_summary, question, answer)
+
+        local = self._is_local()
+        max_chars = OLLAMA_SUMMARY_MAX_CHARS if local else QA_SUMMARY_MAX_CHARS
+        send_kwargs = {"max_output_tokens": OLLAMA_NUM_PREDICT_SUMMARY} if local else {}
 
         attempts = min(self.max_tries, _QA_SUMMARY_MAX_ATTEMPTS)
         last_error = ""
         for attempt in range(1, attempts + 1):
             send_result = self.engine.send(
-                prompt, self.temperature, timeout_override=self.story_timeout,
+                prompt, self._answer_temperature(), timeout_override=self.story_timeout,
+                **send_kwargs,
             )
             if send_result["ok"]:
                 text = self.engine.clean_response(send_result["text"]).strip()
@@ -1391,10 +1718,10 @@ class AIManager:
                     logger.warning("QA summary empty (attempt %d/%d)", attempt, attempts)
                     continue
 
-                if len(text) > QA_SUMMARY_MAX_CHARS:
+                if len(text) > max_chars:
                     # حماية: لو تجاوز النموذج الحد رغم التعليمات نحتفظ
                     # بالنهاية (الأحدث) ونقتطع من البداية (الأقدم)
-                    text = text[-QA_SUMMARY_MAX_CHARS:]
+                    text = text[-max_chars:]
                     newline_pos = text.find("\n")
                     if 0 <= newline_pos < len(text) // 2:
                         text = text[newline_pos + 1:]
@@ -1425,6 +1752,9 @@ def build_ai_manager(db: ProjectDB):
     (زر "اختبار" داخل محرر الخلية)، وui/chat.py (صفحة المحادثة) —
     بدل تكرار نفس منطق قراءة الإعدادات وبناء المحرك في أكثر من مكان.
 
+    🆕 ollama_num_ctx (إعداد المشروع): None/غير صالح = تلقائي، ورقم موجب
+    صريح يتغلّب (راجع get_engine). يُتجاهل لغير Ollama.
+
     يرجع: (ai_manager: AIManager, settings: dict)
     """
     settings = db.get_settings()
@@ -1445,6 +1775,7 @@ def build_ai_manager(db: ProjectDB):
         model=settings.get("model", ""),
         timeout=effective_timeout,
         ollama_url=settings.get("ollama_url", "http://localhost:11434"),
+        num_ctx=_parse_num_ctx(settings.get("ollama_num_ctx")),
     )
     ai = AIManager(
         db, engine,
