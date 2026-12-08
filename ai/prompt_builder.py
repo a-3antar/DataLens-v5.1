@@ -191,7 +191,7 @@ _LITE_SUMMARY_ANSWER_MAX_CHARS = 1200
 _LITE_SUMMARY_OLD_MAX_CHARS = 800
 _LITE_SUMMARY_QUESTION_MAX_CHARS = 400
 # أقصى طول لرسالة الخطأ في prompt إعادة المحاولة القصير
-_LITE_RETRY_ERROR_MAX_CHARS = 400
+_LITE_RETRY_ERROR_MAX_CHARS = 700
 # قص تدريجي للأعمدة (لكل جدول) عند تجاوز الميزانية
 _LITE_COLUMN_TRIM_STEPS = (12, 8, 6)
 # أدنى عدد صفوف لكل مجموعة بيانات عند تقليص الصفوف لضيق الميزانية
@@ -241,6 +241,7 @@ SQL_CONSTRAINTS_LITE = """- Read-only: one single SELECT (or WITH ... SELECT). N
 - Filter on a text value only if it appears in VALUES or in the question; copy it exactly as written in VALUES.
 - Use GROUP BY with SUM/AVG/COUNT for totals, averages and counts; give every aggregate an alias (AS).
 - No LIMIT unless the user asks for a specific number of rows.
+- If the needed columns are in different tables, JOIN them using the JOIN lines in SCHEMA and write columns as table."col".
 - Tables may already be filtered externally: do not re-apply that. Add WHERE only for conditions the user stated."""
 
 KNOWLEDGE_RULES_LITE = (
@@ -1421,6 +1422,7 @@ Rules:
             "4. Prefer aggregation (GROUP BY with SUM/AVG/COUNT) over raw rows; alias every aggregate (AS). "
             "No LIMIT unless the question asks for a specific number of rows.\n"
             "5. Tables may already be filtered externally: do not re-apply that.\n"
+            "5b. If the needed columns are in different tables, JOIN them using the JOIN lines in SCHEMA and write columns as table.\"col\".\n"
             "6. Inside the JSON, escape every double quote of the SQL as \\\" (valid JSON)."
             + follow_rule
         )
@@ -1610,7 +1612,7 @@ Rules:
     @trace_calls
     def _lite_sql_retry(self, question: str, failed_sql: str, error_message: str) -> str:
         """prompt قصير لتصحيح SQL فشل: قواعد + أعمدة الجداول المستخدمة + السؤال + SQL الخاطئ + الخطأ."""
-        used = self._lite_used_tables(failed_sql)
+        used = self._lite_used_tables(f"{failed_sql}\n{error_message or ''}")
         sub = {t: self.schema[t] for t in used if t in (self.schema or {})}
         err = " ".join(str(error_message or "").split())[:_LITE_RETRY_ERROR_MAX_CHARS]
 

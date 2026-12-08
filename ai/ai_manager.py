@@ -201,12 +201,14 @@ _SCHEMA_FIX_TIE_EPS = 1e-9
 _SCHEMA_FIX_CONTAIN_MIN_LEN = 3
 _MAX_SCHEMA_FIX_STEPS = 3
 
+# 🆕 عمود مفقود (بأي صيغة رسالة DuckDB) — لتلميح JOIN عندما يكون العمود في جدول آخر
+_MISSING_COL_FROM_RE = re.compile(r'Referenced column "([^"]+)" not found', re.IGNORECASE)
+
 # 🆕 استخراج احتياطي لأزواج title/sql من رد خطة JSON غير صالح
 # (اقتباسات مزدوجة غير مهرَّبة داخل SQL) — راجع _parse_story_queries.
 _PLAN_ITEM_RE = re.compile(
     r'"title"\s*:\s*"(.*?)"\s*,\s*"sql"\s*:\s*"(.*?)"\s*\}', re.DOTALL
 )
-
 
 @trace_calls
 def _is_effectively_empty(df) -> bool:
@@ -642,10 +644,11 @@ class AIManager:
             logger.warning("SQL execution failed (attempt %d): %s", attempt, last_error)
 
             if attempt < self.max_tries:
+                hint = self._cross_table_hint(last_error, schema)
                 prompt = builder.build_error_retry(
                     original_prompt = base_prompt,
                     failed_sql      = last_sql,
-                    error_message   = last_error,
+                    error_message   = (hint + "\n" + last_error) if hint else last_error,
                     question        = question,
                 )
 
@@ -1228,6 +1231,36 @@ class AIManager:
         return "".join(parts)
 
     @trace_calls
+    def _cross_table_hint(self, error_msg: str, schema: dict) -> str:
+        """
+        🆕 تلميح حتمي (بلا AI): لو العمود المفقود غير موجود في الجداول المستخدمة
+        لكنه موجود في جدول آخر من المشروع، نُخبر النموذج باسم الجدول وشروط الربط
+        (JOIN) من العلاقات المسجَّلة. يُوضع التلميح في بداية رسالة الخطأ كي لا
+        يُقتطع في prompt إعادة المحاولة القصير (lite).
+        يرجع "" لو لا ينطبق.
+        """
+        m = _MISSING_COL_FROM_RE.search(error_msg or "")
+        if not m:
+            return ""
+        wrong = m.group(1).strip()
+        owners = [t for t, info in (schema or {}).items() if wrong in (info.get("columns") or {})]
+        if not owners:
+            return ""
+        owner = owners[0]
+        try:
+            rels = [r for r in self.db.get_relations() if owner in (r["from_table"], r["to_table"])]
+        except Exception:
+            rels = []
+        join = " ; ".join(
+            f'{r["from_table"]}."{r["from_col"]}" = {r["to_table"]}."{r["to_col"]}"' for r in rels
+        )
+        return (
+            f'HINT: column "{wrong}" does NOT exist in the tables used so far; it exists in table {owner}. '
+            f"Add JOIN {owner} ON " + (join or "<matching key columns>") +
+            ". Qualify every column as table.\"column\"."
+        )
+
+    @trace_calls
     def _run_planned_query(
         self,
         sql          : str,
@@ -1312,16 +1345,18 @@ class AIManager:
                 break
 
             question_now = f"{question}\n(الاستعلام المطلوب الآن: {title})"
+            hint = self._cross_table_hint(run["error"], schema)
+            err_for_ai = (hint + "\n" + run["error"]) if hint else run["error"]
             if builder.lite:
                 retry_prompt = builder.build_error_retry(
                     original_prompt="", failed_sql=current,
-                    error_message=run["error"], question=question_now,
+                    error_message=err_for_ai, question=question_now,
                 )
             else:
                 if base_prompt is None:
                     base_prompt = builder.build(question_now)
                 retry_prompt = builder.build_error_retry(
-                    original_prompt=base_prompt, failed_sql=current, error_message=run["error"],
+                    original_prompt=base_prompt, failed_sql=current, error_message=err_for_ai,
                 )
 
             send_result = self.engine.send(

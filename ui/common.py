@@ -916,49 +916,27 @@ def render_themed_table(df, settings_or_theme="ocean_dark", max_rows: int = None
         )
         body_rows.append(f"<tr>{cells}</tr>")
 
-    st.markdown(
-        f"""
-        <style>
-        .{cls}-wrap {{
-            overflow-x: auto;
-            border: 1px solid {colors['accent']}40;
-            border-radius: 6px;
-        }}
-        .{cls} {{
-            width: 100%;
-            border-collapse: collapse;
-            direction: rtl;
-            text-align: right;
-            font-size: 0.9rem;
-        }}
-        .{cls} thead tr {{ background-color: {colors['primary']}; }}
-        .{cls} th {{
-            color: #FFFFFF;
-            padding: 8px 12px;
-            text-align: center;
-            border: 1px solid {colors['accent']}55;
-            white-space: nowrap;
-        }}
-        .{cls} td {{
-            color: {colors['text']};
-            background-color: {colors['card']};
-            padding: 6px 12px;
-            text-align: center;
-            border: 1px solid {colors['accent']}33;
-        }}
-        .{cls} tbody tr:nth-child(even) td {{
-            background-color: {colors['bg']};
-        }}
-        </style>
-        <div class="{cls}-wrap">
-        <table class="{cls}">
-            <thead><tr>{header_cells}</tr></thead>
-            <tbody>{''.join(body_rows)}</tbody>
-        </table>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    # ⚠️ يجب أن يخرج HTML كله بلا مسافات بادئة وبلا أسطر فارغة: Markdown في
+    # Streamlit يعتبر أي سطر يبدأ بـ4 مسافات أو أكثر code block فيعرض الوسوم
+    # كنص حرفي. لذلك يُبنى النص بدمج أجزاء بلا إزاحة ثم يُسطَّح.
+    css = (
+        f".{cls}-wrap {{overflow-x:auto;border:1px solid {colors['accent']}40;border-radius:6px;}}"
+        f".{cls} {{width:100%;border-collapse:collapse;direction:rtl;text-align:right;font-size:0.9rem;}}"
+        f".{cls} thead tr {{background-color:{colors['primary']};}}"
+        f".{cls} th {{color:#FFFFFF;padding:8px 12px;text-align:center;"
+        f"border:1px solid {colors['accent']}55;white-space:nowrap;}}"
+        f".{cls} td {{color:{colors['text']};background-color:{colors['card']};"
+        f"padding:6px 12px;text-align:center;border:1px solid {colors['accent']}33;}}"
+        f".{cls} tbody tr:nth-child(even) td {{background-color:{colors['bg']};}}"
     )
+    table_html = (
+        f"<style>{css}</style>"
+        f'<div class="{cls}-wrap"><table class="{cls}">'
+        f"<thead><tr>{header_cells}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        f"</table></div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 # ══════════════════════════════════════════════════════════════
