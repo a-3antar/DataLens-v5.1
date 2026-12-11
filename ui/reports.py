@@ -37,6 +37,7 @@ from exporters.report_manager import ReportManager
 from exporters.pdf_exporter import PDFExporter
 from exporters.excel_exporter import ExcelExporter
 from exporters.markdown_exporter import MarkdownExporter
+from core.security_utils import safe_filename
 
 @trace_calls
 def show_reports():
@@ -132,11 +133,13 @@ def show_reports():
 @trace_calls
 def _export_and_offer(exporter, report_id, ext, title):
     with temp_export_dir() as out_dir:
-        out_path = out_dir / f"{title}.{ext}"
+        export_name = safe_filename(title, fallback=f"report-{str(report_id)[:8]}")
+        export_filename = f"{export_name}.{ext}"
+        out_path = out_dir / export_filename
         r = exporter.export(report_id, out_path)
         if r["ok"]:
             offer_download(
-                out_path, f"⬇️ تحميل الملف (.{ext})", f"{title}.{ext}",
+                out_path, f"⬇️ تحميل الملف (.{ext})", export_filename,
                 key=f"dl_export_{ext}",
             )
         else:
