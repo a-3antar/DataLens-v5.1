@@ -122,8 +122,10 @@ _is_configured = False
 _LOGGED_FLAG = "_datalens_logged"
 
 _SECRET_PATTERNS = (
-    (re.compile(r"(?i)(api[_ -]?key|token|password|secret|authorization)(\s*[:=]\s*)([^\s,;]+)"), r"\1\2[REDACTED]"),
-    (re.compile(r"(?i)Bearer\s+[^\s,;]+"), "Bearer [REDACTED]"),
+    # Authorization headers may contain a scheme and credential; redact the full value first.
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\bBearer\s+[^\s,;]+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)(api[_ -]?key|token|password|secret)(\s*[:=]\s*)([^\s,;]+)"), r"\1\2[REDACTED]"),
 )
 
 
