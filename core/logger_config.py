@@ -122,9 +122,35 @@ _is_configured = False
 _LOGGED_FLAG = "_datalens_logged"
 
 _SECRET_PATTERNS = (
-    (re.compile(r"(?i)(api[_ -]?key|token|password|secret|authorization)(\s*[:=]\s*)([^\s,;]+)"), r"\1\2[REDACTED]"),
-    (re.compile(r"(?i)Bearer\s+[^\s,;]+"), "Bearer [REDACTED]"),
+    # Authorization headers may contain a scheme and credential; redact the full value first.
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\bBearer\s+[^\s,;]+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)(api[_ -]?key|token|password|secret)(\s*[:=]\s*)([^\s,;]+)"), r"\1\2[REDACTED]"),
 )
+
+
+def _redact_text(value) -> str:
+    text = str(value)
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+class _SecretRedactionFilter(logging.Filter):
+    """تنقيح الأسرار من نص السجل ورسالة الاستثناء قبل كتابتهما."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = _redact_text(record.getMessage())
+            record.args = ()
+            if record.exc_info:
+                formatter = logging.Formatter()
+                record.exc_text = _redact_text(formatter.formatException(record.exc_info))
+                record.exc_info = None
+        except Exception:
+            # لا ينبغي أن يؤدي فشل التنقيح إلى تعطيل التسجيل.
+            pass
+        return True
 
 
 def set_log_username(username: str = None) -> None:
@@ -182,9 +208,7 @@ def _safe_ui_message(record: logging.LogRecord) -> str:
     except Exception:
         message = "تعذر قراءة تفاصيل رسالة السجل"
 
-    for pattern, replacement in _SECRET_PATTERNS:
-        message = pattern.sub(replacement, message)
-
+    message = _redact_text(message)
     message = " ".join(str(message).split())
     return message[:500]
 
@@ -411,12 +435,14 @@ def setup_logging(level: int = logging.INFO) -> None:
     file_handler.setLevel(level)
     file_handler.setFormatter(formatter)
     file_handler.addFilter(_UsernameFilter())
+    file_handler.addFilter(_SecretRedactionFilter())
     file_handler.addFilter(_OnceFilter())
     file_handler._datalens_handler = True
     root_logger.addHandler(file_handler)
 
     ui_handler = _UIQueueHandler()
     ui_handler.setLevel(logging.WARNING)
+    ui_handler.addFilter(_SecretRedactionFilter())
     ui_handler._datalens_handler = True
     root_logger.addHandler(ui_handler)
 
