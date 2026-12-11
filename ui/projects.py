@@ -205,7 +205,7 @@ def _render_project_card(pm, p: dict):
 
         # اسم المشروع بيانات غير موثوقة (قد تأتي من ملف مشروع مستورد).
         # نعرضه كنص دون السماح بحقن HTML.
-        st.write(p["name"])
+        st.text(str(p.get("name", "")))
         if last_updated:
             st.caption(last_updated)
         st.caption(
