@@ -175,6 +175,7 @@ from config import (
     OLLAMA_NUM_PREDICT_SUMMARY, OLLAMA_QA_MAX_QUERIES, OLLAMA_STORY_MAX_QUERIES,
     OLLAMA_HISTORY_QUESTIONS, OLLAMA_SUMMARY_MAX_CHARS, OLLAMA_KNOWLEDGE_MAX_CHARS,
     SQL_PREVALIDATE_VALUES, VALUE_AUTOPICK_MIN_SCORE,
+    AI_ANSWER_MAX_OUTPUT_TOKENS,
 )
 
 logger = logging.getLogger(__name__)
@@ -371,11 +372,16 @@ class AIManager:
     def _sql_send_kwargs(self) -> dict:
         """معاملات send لطلب SQL واحد: سقف الرد لـ Ollama فقط (السحابي بلا تغيير)."""
         return {"max_output_tokens": OLLAMA_NUM_PREDICT_SQL} if self._is_local() else {}
-
     @trace_calls
     def _answer_send_kwargs(self) -> dict:
-        """معاملات send للإجابة/السرد: سقف الرد لـ Ollama فقط."""
-        return {"max_output_tokens": OLLAMA_NUM_PREDICT_ANSWER} if self._is_local() else {}
+        """
+        معاملات send للإجابة/السرد: Ollama له سقفه الخاص، والسحابي يرفع السقف
+        إلى AI_ANSWER_MAX_OUTPUT_TOKENS كي لا تُقطع الإجابة (نماذج التفكير
+        تستهلك جزءاً من السقف الافتراضي 2048 قبل كتابة الرد).
+        """
+        if self._is_local():
+            return {"max_output_tokens": OLLAMA_NUM_PREDICT_ANSWER}
+        return {"max_output_tokens": AI_ANSWER_MAX_OUTPUT_TOKENS}
 
     @trace_calls
     def _qa_max_queries(self) -> int:
@@ -1667,6 +1673,9 @@ class AIManager:
             }
 
         answer_text = self.engine.clean_response(send_result["text"]).strip()
+        if send_result.get("truncated"):
+            # الرد قُطع عند سقف التوكنات: لا نعرضه كأنه كامل
+            answer_text += "\n\n⚠️ _قُطعت الإجابة قبل اكتمالها؛ أعد إرسال السؤال أو اطلب إجابة مختصرة._"
         if not answer_text:
             return {"ok": False, "error": "رد AI فارغ عند توليد الإجابة", "tries": tries, "queries": executed}
 

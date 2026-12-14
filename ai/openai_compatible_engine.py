@@ -164,14 +164,15 @@ class OpenAICompatibleEngine(BaseEngine):
             choices = data.get("choices", [])
             if not choices:
                 return {"ok": False, "error": "الرد لا يحتوي على choices", "error_type": "other"}
-            if choices[0].get("finish_reason") == "length":
-                # الرد وصل لسقف التوكنات: يُسجَّل ليسهل تشخيص JSON المقطوع
+            truncated = choices[0].get("finish_reason") == "length"
+            if truncated:
+                # الرد وصل لسقف التوكنات: يُعاد بعلامة truncated ليتصرف المستدعي
                 logger.warning("%s response hit max_tokens (limit=%s)", self.display_name, payload["max_tokens"])
             text = (choices[0].get("message", {}).get("content") or "").strip()
             if not text:
                 return {"ok": False, "error": "الرد فارغ", "error_type": "other"}
             logger.info("%s response: %d chars", self.display_name, len(text))
-            return {"ok": True, "text": text}
+            return {"ok": True, "text": text, "truncated": truncated}
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
             msg = f"HTTP {status}: {e.response.text[:200]}"

@@ -8,8 +8,14 @@ ai/gemini.py
 - json_mode يضبط generationConfig.responseMimeType = "application/json"
   فيلتزم Gemini برد JSON صالح دون أسوار markdown أو نص قبل/بعد الكائن.
 - نماذج Gemini 2.5 تستهلك جزءاً من maxOutputTokens في "التفكير" الداخلي
-  قبل كتابة الرد، لذا السقف الافتراضي 2048 كان يقطع خطط الاستعلامات؛
-  المستدعي يرفعه لطلبات الخطة عبر max_output_tokens.
+  قبل كتابة الرد، لذا السقف الافتراضي 2048 كان يقطع الردود؛
+  المستدعي يرفعه عبر max_output_tokens (خطط الاستعلامات والإجابات النصية).
+
+🆕 كشف الرد المقطوع:
+- لو أنهى Gemini الرد بسبب MAX_TOKENS يُعاد "truncated": True مع النص
+  الجزئي (وليس نجاحاً صامتاً) ليقرر المستدعي: تنبيه المستخدم أو إعادة المحاولة.
+- نص الرد يُجمَع من كل الـ parts (وليس الأول فقط)، مع تجاهل parts
+  "التفكير" (thought=True) حتى لا يتسرب نص التفكير الداخلي للإجابة.
 """
 
 
@@ -102,8 +108,10 @@ class GeminiEngine(BaseEngine):
     ) -> dict:
         """
         إرسال prompt إلى Gemini وإرجاع الرد.
-        يرجع: {"ok": True, "text": "..."} أو
+        يرجع: {"ok": True, "text": "...", "truncated": bool} أو
               {"ok": False, "error": "...", "error_type": "auth"|"rate_limit"|"transient"|"other"}
+
+        truncated=True يعني أن Gemini توقف عند سقف التوكنات فالنص ناقص.
 
         error_type يُستخدم في AIManager للتمييز بين خطأ دائم (مثل رفض
         المصادقة — لا فائدة من إعادة المحاولة بنفس المفتاح) وخطأ مؤقت
@@ -156,19 +164,33 @@ class GeminiEngine(BaseEngine):
 
             parts = candidates[0].get("content", {}).get("parts", [])
             if not parts:
+                # MAX_TOKENS بلا أي نص: التفكير الداخلي استهلك السقف كله
+                if candidates[0].get("finishReason") == "MAX_TOKENS":
+                    logger.warning(
+                        "Gemini hit MAX_TOKENS before writing any text (limit=%s)",
+                        generation_config["maxOutputTokens"],
+                    )
+                    return {
+                        "ok": False,
+                        "error": "استهلك النموذج سقف التوكنات في التفكير قبل كتابة الرد",
+                        "error_type": "transient",
+                    }
                 return {"ok": False, "error": "الرد لا يحتوي على parts", "error_type": "other"}
 
-            text = parts[0].get("text", "").strip()
+            # كل parts النصية (بدون parts التفكير الداخلي thought=True)
+            text = "".join(
+                p.get("text", "") for p in parts if not p.get("thought")
+            ).strip()
             if not text:
                 return {"ok": False, "error": "الرد فارغ", "error_type": "other"}
 
-            finish = candidates[0].get("finishReason")
-            if finish == "MAX_TOKENS":
-                # الرد وصل لسقف التوكنات: يُسجَّل ليسهل تشخيص JSON المقطوع
+            truncated = candidates[0].get("finishReason") == "MAX_TOKENS"
+            if truncated:
+                # الرد وصل لسقف التوكنات: يُعاد للمستدعي بعلامة truncated ليتصرف
                 logger.warning("Gemini response hit MAX_TOKENS (limit=%s)", generation_config["maxOutputTokens"])
 
             logger.info("Gemini response received: %d chars", len(text))
-            return {"ok": True, "text": text}
+            return {"ok": True, "text": text, "truncated": truncated}
 
         except httpx.HTTPStatusError as e:
             status = e.response.status_code

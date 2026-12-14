@@ -316,3 +316,7 @@ KNOWLEDGE_INSIGHT_QUERIES = 6                 # أقصى عدد استعلاما
 KNOWLEDGE_INSIGHT_SNAPSHOT_ROWS = 20          # صفوف لقطة نتيجة الدليل المخزَّنة مع كل insight
 KNOWLEDGE_JOB_STALE_MINUTES = 30              # مهمة running أقدم من هذا تُعتبر ميتة
 KNOWLEDGE_MAX_CORRELATIONS = 8                # أقصى أزواج ارتباط مخزَّنة لكل جدول
+# سقف توكنات الإجابة النصية (QA/Story/الملخص) للمحركات السحابية. أكبر من
+# الافتراضي 2048 لأن نماذج "التفكير" (Gemini 2.5) تستهلك جزءاً من السقف
+# قبل كتابة الرد فيُقطع بلا خطأ ظاهر.
+AI_ANSWER_MAX_OUTPUT_TOKENS = 8192
