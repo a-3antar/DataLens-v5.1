@@ -6,7 +6,7 @@ core/email_sender.py
 بيئة — لا شيء منها مطلوب لتشغيل بقية التطبيق؛ لو لم تُضبط، تُعاد
 رسالة خطأ واضحة بدل انهيار الصفحة أو محاولة اتصال فاشلة صامتة.
 
-متغيرات البيئة:
+متغيرات البيئة فقط (لا يوجد ملف إعدادات يتضمن أسراراً):
     DATALENS_SMTP_HOST      عنوان خادم SMTP (مطلوب لتفعيل الإرسال)
     DATALENS_SMTP_PORT      المنفذ (افتراضي 587)
     DATALENS_SMTP_USER      اسم المستخدم للمصادقة
@@ -23,25 +23,39 @@ import os
 import smtplib
 from email.message import EmailMessage
 
-## وضعت قيم متغيرات البيئة في ملف mail_param.py
-from core.mail_param import *
-
 logger = logging.getLogger(__name__)
 
 
 @trace_calls
 def _smtp_config() -> dict:
-    port = int(DATALENS_SMTP_PORT or os.environ.get("DATALENS_SMTP_PORT", "587") or 587)
-    use_ssl_env = globals().get("DATALENS_SMTP_USE_SSL", None) or os.environ.get("DATALENS_SMTP_USE_SSL")
-    use_ssl = (str(use_ssl_env) == "1") if use_ssl_env is not None else (port == 465)
+    """قراءة إعدادات SMTP من متغيرات البيئة فقط؛ لا توجد أسرار افتراضية في الكود."""
+    try:
+        port = int(os.getenv("DATALENS_SMTP_PORT", "587"))
+    except (TypeError, ValueError):
+        port = 587
+
+    host = os.getenv("DATALENS_SMTP_HOST", "smtp.gmail.com").strip()
+    user = os.getenv("DATALENS_SMTP_USER", "").strip()
+    password = os.getenv("DATALENS_SMTP_PASSWORD", "")
+    from_addr = os.getenv("DATALENS_SMTP_FROM", "").strip() or user
+
+    tls_value = os.getenv("DATALENS_SMTP_USE_TLS", "1").strip().lower()
+    use_tls = tls_value in {"1", "true", "yes", "on"}
+
+    ssl_value = os.getenv("DATALENS_SMTP_USE_SSL")
+    use_ssl = (
+        ssl_value.strip().lower() in {"1", "true", "yes", "on"}
+        if ssl_value is not None else port == 465
+    )
+
     return {
-        "host"     : DATALENS_SMTP_HOST or os.environ.get("DATALENS_SMTP_HOST", ""),
-        "port"     : port,
-        "user"     : DATALENS_SMTP_USER or os.environ.get("DATALENS_SMTP_USER", ""),
-        "password" : DATALENS_SMTP_PASSWORD or os.environ.get("DATALENS_SMTP_PASSWORD", ""),
-        "from_addr": DATALENS_SMTP_FROM or os.environ.get("DATALENS_SMTP_FROM", "") or os.environ.get("DATALENS_SMTP_USER", ""),
-        "use_tls"  : DATALENS_SMTP_USE_TLS or os.environ.get("DATALENS_SMTP_USE_TLS", "1") != "0",
-        "use_ssl"  : use_ssl,
+        "host": host,
+        "port": port,
+        "user": user,
+        "password": password,
+        "from_addr": from_addr,
+        "use_tls": use_tls,
+        "use_ssl": use_ssl,
     }
     
 @trace_calls

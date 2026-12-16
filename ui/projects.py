@@ -59,6 +59,7 @@ from ui.common import (
 from core.project_db import ProjectDB
 from core.auth import AuthManager
 from config import PROJECTS_DIR
+from core.security_utils import safe_filename
 
 _CARDS_PER_ROW = 3
 
@@ -202,11 +203,11 @@ def _render_project_card(pm, p: dict):
     with st.container(border=True):
         last_updated = _project_last_modified(st.session_state.user_id, p["project_id"])
 
-        st.markdown(
-            f"**{p['name']}**"
-            f"<span style='color:gray'>{last_updated}</span>",
-            unsafe_allow_html=True,
-            )
+        # اسم المشروع بيانات غير موثوقة (قد تأتي من ملف مشروع مستورد).
+        # نعرضه كنص دون السماح بحقن HTML.
+        st.text(str(p.get("name", "")))
+        if last_updated:
+            st.caption(last_updated)
         st.caption(
             f"📄 {p['files_count']} ملفات · "
             f"📝 {p['reports_count']} تقارير · "
@@ -273,11 +274,13 @@ def _render_project_actions_menu(pm, p: dict):
 
     if st.button("⬇️ تصدير المشروع", key=f"export_{pid}", width="stretch"):
         with temp_export_dir() as out_dir:
-            out_path = out_dir / f"{p['name']}.db"
+            export_name = safe_filename(p.get("name"), fallback=f"project-{pid[:8]}")
+            export_filename = f"{export_name}.db"
+            out_path = out_dir / export_filename
             r = pm.export(pid, out_path)
             if r["ok"]:
                 offer_download(
-                    out_path, "⬇️ تحميل الملف", f"{p['name']}.db",
+                    out_path, "⬇️ تحميل الملف", export_filename,
                     key=f"dl_{pid}",
                 )
             else:
@@ -286,11 +289,13 @@ def _render_project_actions_menu(pm, p: dict):
     # 🆕 تصدير مضغوط (.db.gz) — أصغر بكثير، ويقبله الاستيراد مباشرة.
     if st.button("🗜️ تصدير مضغوط (.db.gz)", key=f"export_gz_{pid}", width="stretch"):
         with temp_export_dir() as out_dir:
-            out_path = out_dir / f"{p['name']}.db.gz"
+            export_name = safe_filename(p.get("name"), fallback=f"project-{pid[:8]}")
+            export_filename = f"{export_name}.db.gz"
+            out_path = out_dir / export_filename
             r = pm.export(pid, out_path, compress=True)
             if r["ok"]:
                 offer_download(
-                    out_path, "⬇️ تحميل الملف المضغوط", f"{p['name']}.db.gz",
+                    out_path, "⬇️ تحميل الملف المضغوط", export_filename,
                     key=f"dl_gz_{pid}", mime="application/gzip",
                 )
             else:

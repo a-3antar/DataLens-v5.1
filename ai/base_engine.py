@@ -20,8 +20,11 @@ Abstract base class لكل محركات الـ AI.
 بدل فشل العملية كلها وإعادة طلب كامل، يُرجَع آخر عنصر مكتمل ويُغلَق ما
 بقي مفتوحاً، فتُستخرج الاستعلامات المكتملة من خطة مقطوعة.
 
-🆕 تسجيل نص الـ prompt والرد في وضع DEBUG (_log_send_io):
+🆕 تسجيل نص الـ prompt والرد (اختياري):
 ------------------------------------------------------------
+لا تُسجَّل المحتويات الحساسة افتراضياً حتى عند DEBUG. يلزم تفعيل
+DATALENS_LOG_AI_IO=1 صراحةً لأغراض التشخيص، مع إدراك أن السجلات قد
+تحتوي عينات وبيانات فعلية من المشروع.
 كل كلاس فرعي يعرّف send() يُغلَّف تلقائياً (عبر __init_subclass__) بحيث
 يُكتب في ملف اللوج عند مستوى DEBUG فقط:
   - نص الـ prompt الكامل المُرسَل للمحرك.
@@ -60,7 +63,10 @@ CODE_BLOCK_PATTERN = re.compile(
     re.DOTALL
 )
 
-# سقف أحرف النص المسجَّل (prompt أو رد) في وضع DEBUG؛ 0 = بلا سقف
+# تسجيل محتوى الـ prompts والردود حساس؛ لا يُفعّل إلا بطلب صريح من المشغّل.
+LOG_AI_IO = os.getenv("DATALENS_LOG_AI_IO", "0").strip() == "1"
+
+# سقف أحرف النص المسجَّل (prompt أو رد) عند تفعيل التسجيل الصريح؛ 0 = بلا سقف
 try:
     LOG_PROMPT_MAX_CHARS = int(os.getenv("DATALENS_LOG_PROMPT_MAX_CHARS", "0"))
 except ValueError:
@@ -87,7 +93,7 @@ def _wrap_send_with_io_logging(send):
 
     @wraps(send)
     def wrapper(self, *args, **kwargs):
-        log_on = logger.isEnabledFor(logging.DEBUG)
+        log_on = LOG_AI_IO and logger.isEnabledFor(logging.DEBUG)
         if log_on:
             try:
                 prompt = args[0] if args else kwargs.get("prompt", "")
