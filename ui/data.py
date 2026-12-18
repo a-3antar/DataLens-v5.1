@@ -48,6 +48,20 @@ core.data_manager.DataManager._coerce_filter_value إلى نوع العمود
 اتساقاً مع معيار الاستخدام الموصوف في common.py (التفاعل الكامل
 لـ st.dataframe يُحفظ للحالات التي يحتاجها المستخدم فعلاً كفرز/بحث
 داخل الجدول، وهذه ليست إحداها).
+
+🆕 تحويل النوع إلى int والتحذيرات:
+------------------------------------
+لو تعذّر التحويل إلى int (قيم عشرية) يبقى العمود float وتظهر رسالة
+تحذير بدل "تم التطبيق بنجاح" — الرسالة تأتي من نتيجة
+DataManager.change_dtype ("message")، وكذلك تنبيه القيم غير الرقمية
+التي صارت فارغة.
+
+🆕 خطوات التنظيف المحفوظة:
+-----------------------------
+expander "📜 خطوات التنظيف المحفوظة" لكل جدول: كل عملية تنظيف ناجحة
+تُسجَّل تلقائياً (راجع core/data_manager.py) وتُعاد عند تحديث الملف
+من صفحة الملفات. هنا يستطيع المستخدم تعطيل أي خطوة (تبقى محفوظة ولا
+تُعاد) أو حذفها نهائياً أو مسح السجل كاملاً (بتأكيد من ضغطتين).
 """
 
 
@@ -120,6 +134,8 @@ def show_data():
 
     with tab_relations:
         _render_relations_tab(db, dm, aliases)
+
+    _render_steps_panel(db, dm, table)
 
     st.divider()
     st.subheader("📊 إحصاءات العمود")
@@ -244,6 +260,49 @@ def _render_column_stats(stats: dict):
 
 
 @trace_calls
+def _render_steps_panel(db, dm: DataManager, table: str) -> None:
+    """
+    خطوات التنظيف المسجَّلة للجدول المختار: تعطيل/تفعيل كل خطوة، حذفها،
+    أو مسح السجل كاملاً. الخطوات المفعّلة هي ما يُعاد تطبيقه تلقائياً عند
+    تحديث الملف من صفحة الملفات (الخطوة المعطّلة تبقى محفوظة ولا تُعاد).
+    """
+    steps = db.get_cleaning_steps(table)
+    with st.expander(f"📜 خطوات التنظيف المحفوظة ({len(steps)})", expanded=False):
+        if not steps:
+            st.caption("لا توجد خطوات مسجَّلة لهذا الجدول بعد — تُسجَّل كل عملية تنظيف تُطبّقها تلقائياً.")
+            return
+
+        st.caption("الخطوات المفعّلة تُعاد تلقائياً بالترتيب عند تحديث الملف.")
+        for i, step in enumerate(steps, 1):
+            c1, c2, c3 = st.columns([6, 2, 1])
+            c1.markdown(f"**{i}.** {dm.describe_step(step)}")
+            enabled = c2.checkbox("مفعّلة", value=step["enabled"], key=f"step_en_{step['id']}")
+            if enabled != step["enabled"]:
+                db.set_cleaning_step_enabled(step["id"], enabled)
+                st.rerun()
+            if c3.button("🗑️", key=f"danger_del_step_{step['id']}", help="حذف الخطوة نهائياً"):
+                db.delete_cleaning_step(step["id"])
+                st.rerun()
+
+        st.divider()
+        confirm_key = f"confirm_clear_steps_{table}"
+        if st.session_state.get(confirm_key):
+            st.caption("⚠️ سيُمسح سجل الخطوات كاملاً لهذا الجدول (البيانات الحالية لا تتأثر).")
+            if st.button("⚠️ تأكيد مسح السجل", key=f"danger_confirm_clear_steps_{table}", width='stretch'):
+                db.clear_cleaning_steps(table)
+                st.session_state.pop(confirm_key, None)
+                notify("تم مسح سجل خطوات التنظيف", kind="success")
+                st.rerun()
+            if st.button("إلغاء", key=f"cancel_clear_steps_{table}", width='stretch'):
+                st.session_state.pop(confirm_key, None)
+                st.rerun()
+        else:
+            if st.button("🧹 مسح سجل الخطوات", key=f"clear_steps_{table}", width='stretch'):
+                st.session_state[confirm_key] = True
+                st.rerun()
+
+
+@trace_calls
 def _render_relations_tab(db, dm: DataManager, aliases: list[str]):
     """
     تبويب العلاقات: عرض العلاقات الحالية + إضافة علاقة جديدة عبر قوائم
@@ -306,8 +365,16 @@ def _render_relations_tab(db, dm: DataManager, aliases: list[str]):
 
 @trace_calls
 def _report(r: dict, extra=None):
+    """
+    عرض نتيجة عملية تنظيف. لو حملت النتيجة "message" (مثل الإبقاء على
+    float بدل int، أو قيم لم تُحوَّل لأرقام) يظهر كتحذير بدل رسالة النجاح
+    العادية — العملية نفسها نجحت وحُفظت.
+    """
     if r["ok"]:
-        notify("تم التطبيق بنجاح", kind="success")
+        if r.get("message"):
+            notify(r["message"], kind="warning")
+        else:
+            notify("تم التطبيق بنجاح", kind="success")
         if extra:
             extra(r)
         st.rerun()

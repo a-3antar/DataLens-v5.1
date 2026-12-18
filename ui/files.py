@@ -46,6 +46,18 @@ openpyxl في وضع read_only: أسماء الشيتات من workbook.xml مب
 مجمّعة في قائمة منسدلة واحدة (st.popover بأيقونة "⁝") — يتماشى مع نمط
 القوائم والأزرار الموحّد في ui/common.py (زر تحذيري أحمر ثابت لتأكيد
 الحذف عبر بادئة المفتاح "danger_").
+
+🆕 خطوات التنظيف عند تحديث الملف:
+------------------------------------
+لو للجدول خطوات تنظيف مسجَّلة (راجع core/data_manager.py وصفحة تنظيف
+البيانات)، يعرض مربع التحديث اختياراً من ثلاثة:
+  - إعادة تطبيق الخطوات المحفوظة (الافتراضي) — المفعّلة فقط، بالترتيب.
+  - عدم التطبيق هذه المرة فقط (تبقى الخطوات محفوظة).
+  - عدم التطبيق ومسح السجل.
+بعد التحديث يظهر تقرير: عدد الخطوات المطبّقة، والخطوات التي تُخطّيت مع
+سببها (مثل عمود لم يعد موجوداً في الملف الجديد). التقرير يُحفظ في
+session_state["_steps_report"] ليبقى ظاهراً بعد st.rerun() ثم يُمسح بعد
+عرضه مرة واحدة.
 """
 
 
@@ -70,6 +82,12 @@ logger = logging.getLogger(__name__)
 
 # مفتاح التخزين المؤقت لنتائج فحص الملف المرفوع (الشيتات + أعمدة كل شيت)
 _UPLOAD_CACHE_KEY = "_upload_inspect_cache"
+
+# 🆕 مفتاح تقرير خطوات التنظيف بعد التحديث (يُعرض مرة واحدة ثم يُمسح)
+_STEPS_REPORT_KEY = "_steps_report"
+
+# أقصى عدد خطوات متخطّاة تُعرض تفصيلاً في التقرير
+_STEPS_REPORT_MAX_SKIPPED = 8
 
 
 @trace_calls
@@ -108,6 +126,8 @@ def show_files():
 
     st.title("📄 إدارة الملفات")
 
+    _render_steps_report()
+
     with st.expander("⬆️ رفع ملف جديد", expanded=True):
         _render_upload_form(fm, dm)
 
@@ -121,6 +141,33 @@ def show_files():
 
     for f in files:
         _render_file_card(db, dm, f, settings)
+
+
+# ──────────────────────────────────────────────────────────────
+#  🆕 تقرير خطوات التنظيف بعد التحديث
+# ──────────────────────────────────────────────────────────────
+
+@trace_calls
+def _render_steps_report() -> None:
+    """يعرض (مرة واحدة) تقرير آخر تحديث: الخطوات المطبّقة والمتخطّاة مع السبب."""
+    report = st.session_state.pop(_STEPS_REPORT_KEY, None)
+    if not report:
+        return
+
+    table = report.get("table", "")
+    applied = report.get("applied") or []
+    skipped = report.get("skipped") or []
+
+    if applied:
+        st.success(f"🧹 الجدول '{table}': أُعيد تطبيق {len(applied)} خطوة تنظيف محفوظة.")
+    if skipped:
+        lines = [f"⚠️ الجدول '{table}': تُخطّيت {len(skipped)} خطوة تنظيف لم تنطبق على الملف الجديد:"]
+        for s in skipped[:_STEPS_REPORT_MAX_SKIPPED]:
+            lines.append(f"• {s['text']} — {s['reason']}")
+        if len(skipped) > _STEPS_REPORT_MAX_SKIPPED:
+            lines.append(f"• ... و{len(skipped) - _STEPS_REPORT_MAX_SKIPPED} خطوات أخرى")
+        lines.append("يمكنك مراجعتها أو تعطيلها من «خطوات التنظيف المحفوظة» في صفحة تنظيف البيانات.")
+        st.warning("\n\n".join(lines))
 
 
 # ──────────────────────────────────────────────────────────────
@@ -358,7 +405,8 @@ def _render_delete_widget(db, f: dict):
     """
     حذف الملف بتأكيد ثنائي الضغط (نفس نمط ui/projects.py) — يمنع
     حذفاً عرضياً بضغطة واحدة، خصوصاً أن الحذف يُسقط أي علاقة مبنية
-    على هذا الجدول تلقائياً معه، وتُحذف معه views اللوحات المبنية عليه.
+    على هذا الجدول تلقائياً معه، وتُحذف معه views اللوحات المبنية عليه
+    وخطوات التنظيف المسجَّلة له.
     زر التأكيد النهائي بمفتاح "danger_" فيظهر بلون التحذير الأحمر الثابت.
     """
     confirm_key = f"confirm_delete_file_{f['id']}"
@@ -394,12 +442,30 @@ def _render_refresh_widget(dm: DataManager, f: dict):
     تحديث الجدول من الملف الأصلي: يطلب من المستخدم إعادة اختيار نفس
     الملف من جهازه. لو ضغط "تحديث الآن" بدون اختيار ملف، تظهر رسالة
     الخطأ المطلوبة بدل تحديث فاشل أو صامت.
+
+    🆕 لو للجدول خطوات تنظيف مسجَّلة يظهر اختيار: إعادة تطبيقها (الافتراضي)،
+    أو عدم التطبيق هذه المرة فقط، أو عدم التطبيق ومسح السجل.
     """
     st.caption(f"🔄 تحديث من الملف الأصلي: **{f['original_name']}**")
     refreshed = st.file_uploader(
         "اختر الملف", type=["xlsx", "xls", "csv"],
         key=f"refresh_uploader_{f['id']}", label_visibility="collapsed",
     )
+
+    steps = dm.db.get_cleaning_steps(f["table_alias"])
+    replay_mode = "replay"
+    if steps:
+        enabled_count = sum(1 for s in steps if s["enabled"])
+        labels = {
+            "replay": f"إعادة تطبيق خطوات التنظيف المحفوظة ({enabled_count} مفعّلة من {len(steps)})",
+            "skip": "عدم التطبيق هذه المرة فقط (تبقى الخطوات محفوظة)",
+            "skip_and_clear": "عدم التطبيق ومسح سجل الخطوات",
+        }
+        replay_mode = st.radio(
+            "خطوات التنظيف", list(labels), format_func=labels.get,
+            key=f"refresh_steps_mode_{f['id']}",
+        )
+
     if st.button("تحديث الآن", key=f"refresh_btn_{f['id']}", width='stretch'):
         if refreshed is None:
             st.error(f"لا يمكن التحديث الآن: الملف غير موجود {f['original_name']}")
@@ -415,8 +481,15 @@ def _render_refresh_widget(dm: DataManager, f: dict):
                     original_name=refreshed.name,
                     sheet=f.get("selected_sheet"),
                     columns=f.get("selected_columns") or None,
+                    replay_steps=replay_mode,
                 )
             if r["ok"]:
+                if r.get("steps_applied") or r.get("steps_skipped"):
+                    st.session_state[_STEPS_REPORT_KEY] = {
+                        "table": f["table_alias"],
+                        "applied": r.get("steps_applied") or [],
+                        "skipped": r.get("steps_skipped") or [],
+                    }
                 _start_knowledge_job(dm.db, f["table_alias"])
                 notify(f"تم التحديث — {r['rows']} صف", kind="success")
                 st.rerun()

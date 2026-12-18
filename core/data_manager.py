@@ -33,20 +33,66 @@ _basic_clean يغيّر أسماء الأعمدة (strip + مسافة → "_" + 
     بعد التنظيف عبر _select_columns_after_clean بعد توحيد الأسماء
     المسجَّلة بنفس دالة التنظيف (_normalize_col_name) — فتعمل سواء
     سُجّلت الأسماء بصيغتها الأصلية أو المنظَّفة.
+
+🆕 تذكّر خطوات التنظيف وإعادة تطبيقها عند التحديث:
+------------------------------------------------------
+كل عملية تنظيف يدوية ناجحة (تغيير نوع، تصفية صفوف، حذف صفوف فارغة،
+تنظيف نصوص، تعبئة فراغات) تُسجَّل كخطوة في project.db (جدول
+cleaning_steps — راجع core/project_db.py) بإعداداتها وليس بنتائجها
+(مثلاً strategy="mean" فيُعاد حسابه على البيانات الجديدة).
+  - منطق كل عملية موحَّد في _apply_op(df, op, column, params): دالة تعمل
+    على DataFrame في الذاكرة فقط (لا حفظ ولا تسجيل)، فتستخدمها العمليات
+    الفردية (التي تحفظ وتسجّل) وإعادة التطبيق عند التحديث بنفس الشيفرة.
+  - refresh_from_bytes(replay_steps=...):
+        "replay"         → (الافتراضي) تُطبَّق الخطوات المفعّلة بالترتيب بعد
+                            التنظيف الأولي، ثم يُحفظ الجدول مرة واحدة.
+        "skip"           → لا تُطبَّق هذه المرة وتبقى الخطوات محفوظة.
+        "skip_and_clear" → لا تُطبَّق ويُمسح سجل الخطوات بعد نجاح الحفظ.
+    الخطوة التي تفشل (مثل عمود لم يعد موجوداً) تُتخطّى وتُكمل البقية،
+    ويرجع steps_applied وsteps_skipped (مع السبب) للتقرير في الواجهة.
+  - الرفع الأول (load_file) لجدول بنفس الاسم يمسح خطواته القديمة.
+  - فشل تسجيل الخطوة لا يفشّل العملية نفسها (يُسجَّل في اللوج فقط).
+
+🆕 تحويل العمود إلى int:
+-------------------------
+لو لم تكن كل القيم الفعلية أعداداً صحيحة (مثل 12.5)، يبقى العمود float بدل
+خطأ "cannot safely cast"، ويرجع "kept_as": "float" مع "message" يعرضه
+ui/data.py كتحذير. القيم النصية التي لا تُحوَّل لرقم تصبح فارغة (كما
+كان دائماً) لكن يُبلَّغ عددها الآن في "lost_values"/"message".
 """
 
 
 from core.logger_config import trace_calls
 
+import json
 import logging
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from core.file_manager import FileManager
 from core.project_db   import ProjectDB
 
 logger = logging.getLogger(__name__)
+
+# عمليات تنظيف النصوص: اسم العملية المسجَّلة ← دالة pandas str
+_TEXT_OPS = {
+    "strip_text"     : "strip",
+    "capitalize_text": "capitalize",
+    "uppercase_text" : "upper",
+    "lowercase_text" : "lower",
+}
+_TEXT_OP_LABELS = {
+    "strip_text"     : "إزالة المسافات (Strip)",
+    "capitalize_text": "حرف أول كبير (Capitalize)",
+    "uppercase_text" : "أحرف كبيرة (UPPER)",
+    "lowercase_text" : "أحرف صغيرة (lower)",
+}
+_DROP_MODE_LABELS = {
+    "all": "حذف الصفوف الفارغة كلياً",
+    "any": "حذف الصفوف التي فيها أي قيمة فارغة",
+}
 
 
 class DataManager:
@@ -65,6 +111,8 @@ class DataManager:
     VALID_STRATEGIES = {"mean", "median", "mode", "zero", "value"}
     # طرق حذف الصفوف الفارغة المدعومة
     VALID_DROP_MODES = {"all", "any", "column"}
+    # 🆕 أوضاع التعامل مع خطوات التنظيف المسجَّلة عند تحديث الملف
+    VALID_REPLAY_MODES = {"replay", "skip", "skip_and_clear"}
 
     @trace_calls
     def __init__(self, db: ProjectDB, fm: FileManager):
@@ -164,15 +212,24 @@ class DataManager:
         حفظ في project.db — يُستخدم للرفع الأول. `columns` هنا بأسماء
         الملف الخام كما اختارها المستخدم (تُقرأ بها مباشرة).
 
+        🆕 الرفع الأول يبدأ سجل خطوات التنظيف من جديد: أي خطوات قديمة
+        لجدول بنفس الاسم تُمسح بعد نجاح الحفظ.
+
         يرجع: {"ok": True, "rows": N, "cols": M}
         """
         result = self.fm.read_bytes(file_bytes, extension, sheet, columns)
         if not result["ok"]:
             return result
 
-        return self._store_dataframe(
+        stored = self._store_dataframe(
             result["df"], table_alias, extension, sheet, columns, original_name, file_id,
         )
+        if stored.get("ok"):
+            try:
+                self.db.clear_cleaning_steps(table_alias)
+            except Exception as e:
+                logger.warning("clear_cleaning_steps after load skipped (%s): %s", table_alias, e)
+        return stored
 
     @trace_calls
     def _basic_clean(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -227,6 +284,257 @@ class DataManager:
         return {"ok": True, "df": df[keep]}
 
     # ──────────────────────────────────────────────────────────
+    #  🆕 تنفيذ العمليات (DataFrame في الذاكرة) + تسجيل الخطوات
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def _record_step(self, table_alias: str, op: str, column: Optional[str], params: dict) -> None:
+        """تسجيل خطوة ناجحة في السجل. أي فشل يُسجَّل في اللوج فقط ولا يفشّل العملية."""
+        try:
+            safe = json.loads(json.dumps(params or {}, ensure_ascii=False, default=str))
+            self.db.add_cleaning_step(table_alias, op, column, safe)
+        except Exception as e:
+            logger.warning("record cleaning step skipped (%s.%s, %s): %s", table_alias, column, op, e)
+
+    @trace_calls
+    def _apply_op(self, df: pd.DataFrame, op: str, column: Optional[str], params: Optional[dict]) -> dict:
+        """
+        تطبيق عملية تنظيف واحدة على DataFrame في الذاكرة (لا حفظ ولا تسجيل).
+        المصدر الوحيد لمنطق العمليات: تستخدمه العمليات الفردية وإعادة
+        التطبيق عند تحديث الملف.
+
+        كل عملية تحسب النتيجة كاملة قبل تعديل df، فلا يبقى df معدَّلاً جزئياً
+        عند الفشل.
+
+        يرجع: {"ok": True, "df": DataFrame, ...معلومات خاصة بالعملية}
+               أو {"ok": False, "error": "..."}
+        معلومات العمليات: change_dtype → kept_as/message/lost_values،
+        filter_rows وdrop_empty_rows → before/after، fill_nulls → filled
+        (+ noop=True حين لا فراغات).
+        """
+        params = params or {}
+        try:
+            # ── عمليات لا تشترط عموداً ──
+            if op == "drop_empty_rows":
+                mode = params.get("mode", "all")
+                if mode not in self.VALID_DROP_MODES:
+                    return {"ok": False, "error": f"طريقة غير مدعومة: {mode}"}
+                before = len(df)
+                if mode == "column":
+                    if not column:
+                        return {"ok": False, "error": "يجب تحديد عمود لهذه الطريقة"}
+                    if column not in df.columns:
+                        return {"ok": False, "error": f"العمود '{column}' غير موجود"}
+                    out = df[df[column].notna()]
+                elif mode == "any":
+                    out = df.dropna(how="any")
+                else:
+                    out = df.dropna(how="all")
+                out = out.reset_index(drop=True)
+                return {"ok": True, "df": out, "before": before, "after": len(out)}
+
+            # ── عمليات تشترط عموداً موجوداً ──
+            if op == "fill_nulls":
+                strategy = params.get("strategy")
+                if strategy not in self.VALID_STRATEGIES:
+                    return {"ok": False, "error": f"strategy غير مدعوم: {strategy}"}
+                if strategy == "value" and params.get("value") is None:
+                    return {"ok": False, "error": "يجب تحديد value مع strategy='value'"}
+
+            if op not in ("change_dtype", "filter_rows", "fill_nulls") and op not in _TEXT_OPS:
+                return {"ok": False, "error": f"عملية غير معروفة: {op}"}
+            if not column or column not in df.columns:
+                return {"ok": False, "error": f"العمود '{column}' غير موجود"}
+
+            if op == "change_dtype":
+                return self._op_change_dtype(df, column, params.get("new_type"))
+            if op == "filter_rows":
+                return self._op_filter_rows(df, column, params.get("operator"), params.get("value"))
+            if op == "fill_nulls":
+                return self._op_fill_nulls(df, column, params.get("strategy"), params.get("value"))
+
+            # تنظيف النصوص
+            s = df[column].astype(str)
+            method = _TEXT_OPS[op]
+            if method == "strip":
+                new_col = s.str.strip()
+            elif method == "capitalize":
+                new_col = s.str.capitalize()
+            elif method == "upper":
+                new_col = s.str.upper()
+            else:
+                new_col = s.str.lower()
+            df[column] = new_col
+            return {"ok": True, "df": df}
+
+        except Exception as e:
+            logger.error("_apply_op error (%s.%s): %s", op, column, e)
+            return {"ok": False, "error": str(e)}
+
+    @trace_calls
+    def _op_change_dtype(self, df: pd.DataFrame, column: str, new_type: str) -> dict:
+        """تغيير نوع عمود (راجع توثيق الوحدة لسلوك int)."""
+        series = df[column]
+        extra: dict = {}
+
+        if new_type in ("int", "float"):
+            num = pd.to_numeric(series, errors="coerce").astype(float)
+            lost = int((num.isna() & series.notna()).sum())
+            if lost:
+                extra["lost_values"] = lost
+                extra["message"] = f"تنبيه: {lost} قيمة لم تُحوَّل إلى رقم وصارت فارغة"
+
+            if new_type == "float":
+                new_col = num
+            else:
+                valid = num.dropna()
+                with np.errstate(invalid="ignore"):
+                    non_integral = int((~(np.isfinite(valid) & (valid % 1 == 0))).sum())
+                if non_integral == 0:
+                    new_col = num.astype("Int64")
+                else:
+                    new_col = num
+                    extra["kept_as"] = "float"
+                    msg = (f"تعذّر التحويل إلى int لأن العمود يحتوي {non_integral} قيمة عشرية "
+                           f"— أُبقي العمود float")
+                    extra["message"] = msg + ("؛ " + extra["message"] if extra.get("message") else "")
+        elif new_type == "str":
+            new_col = series.astype(str)
+        elif new_type == "date":
+            # نُبقي النوع datetime64 فعلياً (وليس نصاً منسقاً) حتى
+            # تعمل دوال التاريخ في DuckDB (مثل DATE_TRUNC) مباشرة
+            # بدون الحاجة لأي CAST يدوي من الذكاء الاصطناعي.
+            new_col = pd.to_datetime(series, errors="coerce")
+        elif new_type == "bool":
+            new_col = series.astype(bool)
+        else:
+            return {"ok": False, "error": f"نوع غير مدعوم: {new_type}"}
+
+        df[column] = new_col
+        return {"ok": True, "df": df, **extra}
+
+    @trace_calls
+    def _op_filter_rows(self, df: pd.DataFrame, column: str, operator: str, value: object) -> dict:
+        """تصفية الصفوف (القيمة تُحوَّل لنوع العمود أولاً)."""
+        before = len(df)
+        coerced_value, coerce_error = self._coerce_filter_value(df[column], operator, value)
+        if coerce_error:
+            return {"ok": False, "error": coerce_error}
+
+        if operator == "==":
+            out = df[df[column] == coerced_value]
+        elif operator == "!=":
+            out = df[df[column] != coerced_value]
+        elif operator == ">":
+            out = df[df[column] > coerced_value]
+        elif operator == "<":
+            out = df[df[column] < coerced_value]
+        elif operator == ">=":
+            out = df[df[column] >= coerced_value]
+        elif operator == "<=":
+            out = df[df[column] <= coerced_value]
+        elif operator == "contains":
+            out = df[df[column].astype(str).str.contains(str(coerced_value), na=False)]
+        else:
+            return {"ok": False, "error": f"عملية غير مدعومة: {operator}"}
+
+        out = out.reset_index(drop=True)
+        return {"ok": True, "df": out, "before": before, "after": len(out)}
+
+    @trace_calls
+    def _op_fill_nulls(self, df: pd.DataFrame, column: str, strategy: str, value: object) -> dict:
+        """تعبئة الفراغات. لا فراغات → noop (لا حفظ ولا تسجيل في العملية الفردية)."""
+        null_count = int(df[column].isna().sum())
+        if null_count == 0:
+            return {"ok": True, "df": df, "filled": 0, "noop": True}
+
+        if strategy == "mean":
+            fill_val = df[column].mean()
+        elif strategy == "median":
+            fill_val = df[column].median()
+        elif strategy == "mode":
+            fill_val = df[column].mode()[0]
+        elif strategy == "zero":
+            fill_val = 0
+        else:  # value
+            fill_val = value
+
+        df[column] = df[column].fillna(fill_val)
+        return {"ok": True, "df": df, "filled": null_count}
+
+    @trace_calls
+    def _execute_op(self, table_alias: str, op: str, column: Optional[str], params: dict) -> dict:
+        """
+        عملية فردية كاملة: تحميل الجدول ← تطبيق ← حفظ ← وسم المعرفة stale ←
+        تسجيل الخطوة. يرجع نتيجة _apply_op بدون "df" (ومعها noop لو لا تغيير).
+        """
+        df = self.db.get_clean_data(table_alias)
+        if df is None:
+            return {"ok": False, "error": f"الجدول '{table_alias}' غير موجود"}
+
+        result = self._apply_op(df, op, column, params)
+        if not result["ok"]:
+            return result
+
+        info = {k: v for k, v in result.items() if k not in ("df", "ok")}
+        if info.get("noop"):
+            return {"ok": True, **info}
+
+        try:
+            self.db.save_clean_data(table_alias, result["df"])
+        except Exception as e:
+            logger.error("%s save error: %s", op, e)
+            return {"ok": False, "error": str(e)}
+
+        self._mark_knowledge_stale(table_alias)
+        self._record_step(table_alias, op, column, params)
+        return {"ok": True, **info}
+
+    @trace_calls
+    def _replay_steps(self, df: pd.DataFrame, steps: list) -> tuple:
+        """
+        إعادة تطبيق خطوات مسجَّلة بالترتيب على DataFrame في الذاكرة. الخطوة
+        الفاشلة تُتخطّى وتُكمل البقية.
+        يرجع (df, applied, skipped): applied = [{"id","text"}]،
+        skipped = [{"id","text","reason"}].
+        """
+        applied, skipped = [], []
+        for step in steps:
+            text = self.describe_step(step)
+            res = self._apply_op(df, step["op"], step.get("column_name"), step.get("params"))
+            if res["ok"]:
+                df = res["df"]
+                applied.append({"id": step["id"], "text": text})
+            else:
+                skipped.append({"id": step["id"], "text": text, "reason": res.get("error", "")})
+                logger.warning("replay step skipped (%s): %s", text, res.get("error"))
+        return df, applied, skipped
+
+    @staticmethod
+    @trace_calls
+    def describe_step(step: dict) -> str:
+        """وصف عربي قصير لخطوة مسجَّلة (للعرض في الواجهة وتقارير التحديث)."""
+        op = step.get("op")
+        col = step.get("column_name") or ""
+        p = step.get("params") or {}
+        if op == "change_dtype":
+            return f"تغيير نوع «{col}» إلى {p.get('new_type')}"
+        if op == "filter_rows":
+            return f"تصفية الصفوف: «{col}» {p.get('operator')} {p.get('value')}"
+        if op == "drop_empty_rows":
+            mode = p.get("mode", "all")
+            if mode == "column":
+                return f"حذف الصفوف التي «{col}» فيها فارغ"
+            return _DROP_MODE_LABELS.get(mode, "حذف الصفوف الفارغة")
+        if op in _TEXT_OP_LABELS:
+            return f"{_TEXT_OP_LABELS[op]} على «{col}»"
+        if op == "fill_nulls":
+            strategy = p.get("strategy")
+            extra = f" = {p.get('value')}" if strategy == "value" else ""
+            return f"تعبئة فراغات «{col}» ({strategy}{extra})"
+        return str(op)
+
+    # ──────────────────────────────────────────────────────────
     #  تغيير نوع البيانات
     # ──────────────────────────────────────────────────────────
 
@@ -235,38 +543,16 @@ class DataManager:
         """
         تغيير نوع عمود وحفظ التعديل.
         الأنواع المدعومة: int | float | str | date | bool
+
+        🆕 int: لو وُجدت قيم عشرية يبقى العمود float دون خطأ، ويرجع
+        {"ok": True, "kept_as": "float", "message": "..."}.
+        قد يرجع أيضاً "lost_values"/"message" لقيم لم تُحوَّل لأرقام.
         """
-        df = self.db.get_clean_data(table_alias)
-        if df is None:
-            return {"ok": False, "error": f"الجدول '{table_alias}' غير موجود"}
-        if column not in df.columns:
-            return {"ok": False, "error": f"العمود '{column}' غير موجود"}
-
-        try:
-            if new_type == "int":
-                df[column] = pd.to_numeric(df[column], errors="coerce").astype("Int64")
-            elif new_type == "float":
-                df[column] = pd.to_numeric(df[column], errors="coerce").astype(float)
-            elif new_type == "str":
-                df[column] = df[column].astype(str)
-            elif new_type == "date":
-                # نُبقي النوع datetime64 فعلياً (وليس نصاً منسقاً) حتى
-                # تعمل دوال التاريخ في DuckDB (مثل DATE_TRUNC) مباشرة
-                # بدون الحاجة لأي CAST يدوي من الذكاء الاصطناعي.
-                df[column] = pd.to_datetime(df[column], errors="coerce")
-            elif new_type == "bool":
-                df[column] = df[column].astype(bool)
-            else:
-                return {"ok": False, "error": f"نوع غير مدعوم: {new_type}"}
-
-            self.db.save_clean_data(table_alias, df)
-            self._mark_knowledge_stale(table_alias)
-            logger.info("dtype changed: %s.%s -> %s", table_alias, column, new_type)
-            return {"ok": True}
-
-        except Exception as e:
-            logger.error("change_dtype error: %s", e)
-            return {"ok": False, "error": str(e)}
+        result = self._execute_op(table_alias, "change_dtype", column, {"new_type": new_type})
+        if result["ok"]:
+            logger.info("dtype changed: %s.%s -> %s%s", table_alias, column, new_type,
+                        f" (kept {result['kept_as']})" if result.get("kept_as") else "")
+        return result
 
     # ──────────────────────────────────────────────────────────
     #  تصفية الصفوف
@@ -325,45 +611,12 @@ class DataManager:
         تصفية الصفوف وحفظ النتيجة.
         العمليات المدعومة: == | != | > | < | >= | <= | contains
         """
-        df = self.db.get_clean_data(table_alias)
-        if df is None:
-            return {"ok": False, "error": f"الجدول '{table_alias}' غير موجود"}
-        if column not in df.columns:
-            return {"ok": False, "error": f"العمود '{column}' غير موجود"}
-
-        before = len(df)
-        try:
-            # تحويل القيمة لنوع العمود الفعلي قبل أي مقارنة
-            coerced_value, coerce_error = self._coerce_filter_value(df[column], operator, value)
-            if coerce_error:
-                return {"ok": False, "error": coerce_error}
-
-            if operator == "==":
-                df = df[df[column] == coerced_value]
-            elif operator == "!=":
-                df = df[df[column] != coerced_value]
-            elif operator == ">":
-                df = df[df[column] > coerced_value]
-            elif operator == "<":
-                df = df[df[column] < coerced_value]
-            elif operator == ">=":
-                df = df[df[column] >= coerced_value]
-            elif operator == "<=":
-                df = df[df[column] <= coerced_value]
-            elif operator == "contains":
-                df = df[df[column].astype(str).str.contains(str(coerced_value), na=False)]
-            else:
-                return {"ok": False, "error": f"عملية غير مدعومة: {operator}"}
-
-            df = df.reset_index(drop=True)
-            self.db.save_clean_data(table_alias, df)
-            self._mark_knowledge_stale(table_alias)
-            logger.info("filter_rows: %s — %d -> %d rows", table_alias, before, len(df))
-            return {"ok": True, "before": before, "after": len(df)}
-
-        except Exception as e:
-            logger.error("filter_rows error: %s", e)
-            return {"ok": False, "error": str(e)}
+        result = self._execute_op(
+            table_alias, "filter_rows", column, {"operator": operator, "value": value},
+        )
+        if result["ok"]:
+            logger.info("filter_rows: %s — %d -> %d rows", table_alias, result["before"], result["after"])
+        return result
 
     # ──────────────────────────────────────────────────────────
     #  حذف الصفوف الفارغة
@@ -389,36 +642,14 @@ class DataManager:
         if mode not in self.VALID_DROP_MODES:
             return {"ok": False, "error": f"طريقة غير مدعومة: {mode}"}
 
-        df = self.db.get_clean_data(table_alias)
-        if df is None:
-            return {"ok": False, "error": f"الجدول '{table_alias}' غير موجود"}
-
-        before = len(df)
-        try:
-            if mode == "column":
-                if not column:
-                    return {"ok": False, "error": "يجب تحديد عمود لهذه الطريقة"}
-                if column not in df.columns:
-                    return {"ok": False, "error": f"العمود '{column}' غير موجود"}
-                df = df[df[column].notna()]
-            elif mode == "any":
-                df = df.dropna(how="any")
-            else:  # "all"
-                df = df.dropna(how="all")
-
-            df = df.reset_index(drop=True)
-            self.db.save_clean_data(table_alias, df)
-            self._mark_knowledge_stale(table_alias)
-            after = len(df)
+        col = column if mode == "column" else None
+        result = self._execute_op(table_alias, "drop_empty_rows", col, {"mode": mode})
+        if result["ok"]:
             logger.info(
                 "drop_empty_rows: %s (mode=%s%s) — %d -> %d rows",
-                table_alias, mode, f", column={column}" if column else "", before, after
+                table_alias, mode, f", column={column}" if col else "", result["before"], result["after"],
             )
-            return {"ok": True, "before": before, "after": after}
-
-        except Exception as e:
-            logger.error("drop_empty_rows error: %s", e)
-            return {"ok": False, "error": str(e)}
+        return result
 
     # ──────────────────────────────────────────────────────────
     #  تنظيف النصوص
@@ -426,43 +657,23 @@ class DataManager:
 
     @trace_calls
     def strip_text(self, table_alias: str, column: str) -> dict:
-        return self._text_op(table_alias, column, "strip")
+        return self._text_op(table_alias, column, "strip_text")
 
     @trace_calls
     def capitalize_text(self, table_alias: str, column: str) -> dict:
-        return self._text_op(table_alias, column, "capitalize")
+        return self._text_op(table_alias, column, "capitalize_text")
 
     @trace_calls
     def uppercase_text(self, table_alias: str, column: str) -> dict:
-        return self._text_op(table_alias, column, "upper")
+        return self._text_op(table_alias, column, "uppercase_text")
 
     @trace_calls
     def lowercase_text(self, table_alias: str, column: str) -> dict:
-        return self._text_op(table_alias, column, "lower")
+        return self._text_op(table_alias, column, "lowercase_text")
 
     @trace_calls
     def _text_op(self, table_alias: str, column: str, op: str) -> dict:
-        df = self.db.get_clean_data(table_alias)
-        if df is None:
-            return {"ok": False, "error": f"الجدول '{table_alias}' غير موجود"}
-        if column not in df.columns:
-            return {"ok": False, "error": f"العمود '{column}' غير موجود"}
-        try:
-            s = df[column].astype(str)
-            if op == "strip":
-                df[column] = s.str.strip()
-            elif op == "capitalize":
-                df[column] = s.str.capitalize()
-            elif op == "upper":
-                df[column] = s.str.upper()
-            elif op == "lower":
-                df[column] = s.str.lower()
-            self.db.save_clean_data(table_alias, df)
-            self._mark_knowledge_stale(table_alias)
-            return {"ok": True}
-        except Exception as e:
-            logger.error("text_op error: %s", e)
-            return {"ok": False, "error": str(e)}
+        return self._execute_op(table_alias, op, column, {})
 
     # ──────────────────────────────────────────────────────────
     #  معالجة القيم الفارغة
@@ -481,7 +692,8 @@ class DataManager:
         الـ strategies المدعومة: mean | median | mode | zero | value
 
         نفحص صحة strategy أولاً قبل فحص null_count حتى لا يمر strategy
-        خاطئ عندما تكون nulls == 0.
+        خاطئ عندما تكون nulls == 0. عند عدم وجود فراغات لا يُحفظ شيء ولا
+        تُسجَّل خطوة.
         """
         if strategy not in self.VALID_STRATEGIES:
             return {"ok": False, "error": f"strategy غير مدعوم: {strategy}"}
@@ -489,40 +701,15 @@ class DataManager:
         if strategy == "value" and value is None:
             return {"ok": False, "error": "يجب تحديد value مع strategy='value'"}
 
-        df = self.db.get_clean_data(table_alias)
-        if df is None:
-            return {"ok": False, "error": f"الجدول '{table_alias}' غير موجود"}
-        if column not in df.columns:
-            return {"ok": False, "error": f"العمود '{column}' غير موجود"}
-
-        null_count = int(df[column].isna().sum())
-        if null_count == 0:
-            return {"ok": True, "filled": 0}
-
-        try:
-            if strategy == "mean":
-                fill_val = df[column].mean()
-            elif strategy == "median":
-                fill_val = df[column].median()
-            elif strategy == "mode":
-                fill_val = df[column].mode()[0]
-            elif strategy == "zero":
-                fill_val = 0
-            else:  # value
-                fill_val = value
-
-            df[column] = df[column].fillna(fill_val)
-            self.db.save_clean_data(table_alias, df)
-            self._mark_knowledge_stale(table_alias)
+        result = self._execute_op(
+            table_alias, "fill_nulls", column, {"strategy": strategy, "value": value},
+        )
+        if result["ok"] and result.get("filled"):
             logger.info(
                 "fill_nulls: %s.%s — %d nulls filled (%s)",
-                table_alias, column, null_count, strategy
+                table_alias, column, result["filled"], strategy,
             )
-            return {"ok": True, "filled": null_count}
-
-        except Exception as e:
-            logger.error("fill_nulls error: %s", e)
-            return {"ok": False, "error": str(e)}
+        return {k: v for k, v in result.items() if k != "noop"}
 
     # ──────────────────────────────────────────────────────────
     #  معلومات الجدول
@@ -631,6 +818,7 @@ class DataManager:
         original_name: str = "",
         sheet      : Optional[str] = None,
         columns    : Optional[list] = None,
+        replay_steps: str = "replay",
     ) -> dict:
         """
         إعادة تحميل البيانات: يُطلب من المستخدم إعادة اختيار نفس الملف
@@ -642,8 +830,16 @@ class DataManager:
         read_bytes (التي تبحث بأسماء الملف الخام وكانت تُرجع "أعمدة غير
         موجودة" رغم أن الملف نفسه). نقرأ الملف كاملاً، ننظّفه، ثم نصفّي
         الأعمدة المسجَّلة بعد التنظيف — راجع _select_columns_after_clean.
+
+        🆕 replay_steps: "replay" (الافتراضي) | "skip" | "skip_and_clear" —
+        راجع توثيق الوحدة. يرجع علاوة على الحقول المعتادة:
+        "steps_applied": [{"id","text"}]، "steps_skipped": [{"id","text","reason"}].
         """
-        logger.info("Refreshing table '%s' from freshly re-uploaded file", table_alias)
+        if replay_steps not in self.VALID_REPLAY_MODES:
+            return {"ok": False, "error": f"وضع خطوات التنظيف غير مدعوم: {replay_steps}"}
+
+        logger.info("Refreshing table '%s' from freshly re-uploaded file (steps=%s)",
+                    table_alias, replay_steps)
 
         result = self.fm.read_bytes(file_bytes, extension, sheet, None)
         if not result["ok"]:
@@ -656,6 +852,26 @@ class DataManager:
             return selected
         df = selected["df"]
 
-        return self._save_clean_and_register(
+        applied, skipped = [], []
+        if replay_steps == "replay":
+            steps = self.db.get_cleaning_steps(table_alias, only_enabled=True)
+            if steps:
+                df, applied, skipped = self._replay_steps(df, steps)
+                logger.info("Cleaning steps replayed for '%s': %d applied, %d skipped",
+                            table_alias, len(applied), len(skipped))
+
+        saved = self._save_clean_and_register(
             df, table_alias, extension, sheet, list(df.columns), original_name, file_id,
         )
+        if not saved.get("ok"):
+            return saved
+
+        if replay_steps == "skip_and_clear":
+            try:
+                self.db.clear_cleaning_steps(table_alias)
+            except Exception as e:
+                logger.warning("clear_cleaning_steps after refresh skipped (%s): %s", table_alias, e)
+
+        saved["steps_applied"] = applied
+        saved["steps_skipped"] = skipped
+        return saved

@@ -14,13 +14,27 @@ save_settings() (ui/settings.py، ui/dashboards.py، ui/chat.py...).
 القيم القديمة غير المُشفَّرة (قبل هذا التحديث) تستمر بالعمل تلقائياً
 (راجع core/crypto.decrypt_value)، وتُشفَّر عند أول حفظ جديد لها.
 
-🆕 حذف ملف (remove_file) — Cascade على العلاقات:
-------------------------------------------------------
+🆕 حذف ملف (remove_file) — Cascade على العلاقات وخطوات التنظيف:
+------------------------------------------------------------------
 حذف جدول يُستخدم كطرف في علاقة (relations) يحذف تلك العلاقة تلقائياً
 معه (سواء كان الجدول from_table أو to_table) — بدل ترك علاقة يتيمة
 تشير لجدول غير موجود، وهو ما كان سيُربك AI عند بناء الـ schema/prompt
 لاحقاً. الدالة تُرجع الآن عدد العلاقات المحذوفة تبعاً حتى تُبلّغ
-الواجهة المستخدم بوضوح.
+الواجهة المستخدم بوضوح. وبنفس المنطق تُحذف خطوات التنظيف المسجَّلة
+لهذا الجدول (cleaning_steps) — بلا تغيير في شكل القيمة المرجعة.
+
+🆕 خطوات التنظيف المسجَّلة (cleaning_steps):
+------------------------------------------------
+كل عملية تنظيف يدوية ناجحة على جدول (تغيير نوع، تصفية صفوف، حذف صفوف
+فارغة، تنظيف نصوص، تعبئة فراغات) تُسجَّل كخطوة: (الجدول، الترتيب،
+العملية، العمود، المعاملات JSON، مفعّلة؟). الغرض: إعادة تطبيق نفس
+الخطوات تلقائياً عند تحديث الملف من مصدره (DataManager.refresh_from_bytes)
+بدل ضياعها، مع إمكانية تعطيل أي خطوة أو حذفها من الواجهة.
+تُسجَّل الإعدادات (مثل strategy="mean") وليس نتائجها، فتُعاد حساباتها
+على البيانات الجديدة. هذا الملف يخزّن ويقرأ فقط؛ تنفيذ الخطوات في
+core/data_manager.py. الجدول يُنشأ بـ CREATE TABLE IF NOT EXISTS فتعمل
+ملفات المشاريع القديمة بلا ترحيل. أُلحقت أسماء الأعمدة/المعاملات كما
+مُرِّرت من المستدعي (لا تحويل).
 
 🆕 نسخ احتياطي (backup) — سقف 20 نسخة مع تدوير تلقائي:
 ------------------------------------------------------------
@@ -182,6 +196,22 @@ class ProjectDB:
                 selected_sheet  TEXT,
                 selected_columns TEXT NOT NULL DEFAULT '[]',
                 uploaded_at     TEXT NOT NULL
+            )
+            """,
+            # 🆕 خطوات التنظيف المسجَّلة لكل جدول (راجع توثيق الوحدة).
+            # لا مفتاح خارجي على source_files عمداً: حذف الجدول يحذفها
+            # صراحةً في remove_file، وإعادة الرفع بنفس الاسم تمسحها
+            # صراحةً عبر clear_cleaning_steps (لا تعتمد على Cascade).
+            """
+            CREATE TABLE IF NOT EXISTS cleaning_steps (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                table_alias TEXT NOT NULL,
+                position    INTEGER NOT NULL,
+                op          TEXT NOT NULL,
+                column_name TEXT,
+                params      TEXT NOT NULL DEFAULT '{}',
+                enabled     INTEGER NOT NULL DEFAULT 1,
+                created_at  TEXT NOT NULL
             )
             """,
             # العلاقات بين الجداول
@@ -430,6 +460,7 @@ class ProjectDB:
         كجدول مصدر (from_table) أو هدف (to_table) — تُحذف تلقائياً معه،
         لأن العلاقة أصبحت بلا معنى بمجرد اختفاء أحد طرفيها (تجنّباً
         لعلاقات "يتيمة" تُربك AI لاحقاً عند بناء الـ schema/prompt).
+        وبالمثل تُحذف خطوات التنظيف المسجَّلة لهذا الجدول (cleaning_steps).
 
         يرجع: {"removed_relations": N} — عدد العلاقات المحذوفة تبعاً،
         حتى تعرضه الواجهة كتنبيه واضح للمستخدم بدل حذف صامت.
@@ -450,6 +481,8 @@ class ProjectDB:
                     )
                     removed_relations = cursor.rowcount
 
+                    conn.execute("DELETE FROM cleaning_steps WHERE table_alias = ?", (alias,))
+
                 conn.execute("DELETE FROM source_files WHERE id = ?", (file_id,))
                 conn.commit()
             if removed_relations:
@@ -462,6 +495,115 @@ class ProjectDB:
             return {"removed_relations": removed_relations}
         except sqlite3.Error as e:
             logger.error("remove_file error: %s", e)
+            raise
+
+    # ──────────────────────────────────────────────────────────
+    #  🆕 خطوات التنظيف المسجَّلة (راجع توثيق الوحدة)
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def add_cleaning_step(
+        self,
+        table_alias: str,
+        op         : str,
+        column_name: Optional[str] = None,
+        params     : Optional[dict] = None,
+    ) -> int:
+        """
+        تسجيل خطوة تنظيف جديدة في آخر ترتيب لهذا الجدول (مفعّلة افتراضياً).
+        يرجع id الخطوة.
+        """
+        try:
+            with _connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(position), 0) AS p FROM cleaning_steps WHERE table_alias = ?",
+                    (table_alias,)
+                ).fetchone()
+                cursor = conn.execute(
+                    """
+                    INSERT INTO cleaning_steps
+                        (table_alias, position, op, column_name, params, enabled, created_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (table_alias, int(row["p"]) + 1, op, column_name,
+                     json.dumps(params or {}, ensure_ascii=False), _now())
+                )
+                conn.commit()
+            logger.info("Cleaning step recorded: %s.%s (%s)", table_alias, column_name or "-", op)
+            return int(cursor.lastrowid)
+        except sqlite3.Error as e:
+            logger.error("add_cleaning_step error: %s", e)
+            raise
+
+    @trace_calls
+    def get_cleaning_steps(self, table_alias: str, only_enabled: bool = False) -> list[dict]:
+        """
+        خطوات تنظيف جدول مرتبة حسب الترتيب. كل عنصر:
+        {"id", "table_alias", "position", "op", "column_name",
+         "params": dict, "enabled": bool, "created_at"}.
+        only_enabled=True: المفعّلة فقط (ما يُعاد تطبيقه عند التحديث).
+        """
+        try:
+            sql = "SELECT * FROM cleaning_steps WHERE table_alias = ?"
+            if only_enabled:
+                sql += " AND enabled = 1"
+            sql += " ORDER BY position, id"
+            with _connect(self.db_path) as conn:
+                rows = conn.execute(sql, (table_alias,)).fetchall()
+            result = []
+            for row in rows:
+                d = dict(row)
+                try:
+                    d["params"] = json.loads(d["params"]) if d.get("params") else {}
+                except (TypeError, ValueError):
+                    d["params"] = {}
+                d["enabled"] = bool(d["enabled"])
+                result.append(d)
+            return result
+        except sqlite3.Error as e:
+            logger.error("get_cleaning_steps error: %s", e)
+            return []
+
+    @trace_calls
+    def set_cleaning_step_enabled(self, step_id: int, enabled: bool) -> None:
+        """تفعيل/تعطيل خطوة (المعطّلة تبقى محفوظة ولا تُعاد عند التحديث)."""
+        try:
+            with _connect(self.db_path) as conn:
+                conn.execute(
+                    "UPDATE cleaning_steps SET enabled = ? WHERE id = ?",
+                    (1 if enabled else 0, step_id)
+                )
+                conn.commit()
+        except sqlite3.Error as e:
+            logger.error("set_cleaning_step_enabled error: %s", e)
+            raise
+
+    @trace_calls
+    def delete_cleaning_step(self, step_id: int) -> None:
+        """حذف خطوة واحدة نهائياً من السجل."""
+        try:
+            with _connect(self.db_path) as conn:
+                conn.execute("DELETE FROM cleaning_steps WHERE id = ?", (step_id,))
+                conn.commit()
+            logger.info("Cleaning step deleted: id=%d", step_id)
+        except sqlite3.Error as e:
+            logger.error("delete_cleaning_step error: %s", e)
+            raise
+
+    @trace_calls
+    def clear_cleaning_steps(self, table_alias: str) -> int:
+        """مسح كل خطوات جدول (رفع جديد بنفس الاسم، أو اختيار «مسح السجل»). يرجع عدد المحذوف."""
+        try:
+            with _connect(self.db_path) as conn:
+                cursor = conn.execute(
+                    "DELETE FROM cleaning_steps WHERE table_alias = ?", (table_alias,)
+                )
+                conn.commit()
+            if cursor.rowcount:
+                logger.info("Cleaning steps cleared: %s (%d)", table_alias, cursor.rowcount)
+            return cursor.rowcount
+        except sqlite3.Error as e:
+            logger.error("clear_cleaning_steps error: %s", e)
             raise
 
     # ──────────────────────────────────────────────────────────

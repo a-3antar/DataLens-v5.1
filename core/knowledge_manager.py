@@ -18,6 +18,15 @@ core/knowledge_manager.py
   يُرفض. يُخزَّن معه الـ SQL ولقطة صغيرة من النتيجة.
 الطبقتان ب وج تُرسلان temperature=0.0 صراحةً ولا تعتمدان على إعدادات المشروع.
 
+🆕 طرق التجميع (AGGREGATIONS):
+-------------------------------
+SUM | AVG | MEDIAN | COUNT | COUNT DISTINCT | MIN | MAX | NONE. أُضيفت MEDIAN
+(الوسيط) للأعمدة التي يكون الوسيط فيها أدق من المتوسط (توزيع منحرف أو قيم
+شاذة، مثل الرواتب والأسعار). تظهر تلقائياً في قائمة التحرير اليدوي في
+ui/knowledge.py (المصدر نفس الثابت)، وتقبلها _validate_semantic، وتُذكر في
+قواعد الطبقة ب (العادية والـ lite). الصفوف المخزَّنة سابقاً لا تتأثر.
+DuckDB يدعم MEDIAN(col) مباشرة.
+
 🆕 وضع Ollama الخفيف (lite) للطبقتين ب وج:
 ---------------------------------------------
 lite = ai.engine من نوع OllamaEngine (_is_local). المحركات السحابية بلا أي
@@ -112,7 +121,7 @@ LAYER_INSIGHT = "insight"
 ALL_LAYERS = (LAYER_PROFILE, LAYER_SEMANTIC, LAYER_INSIGHT)
 
 ROLES = ("id", "category", "measure", "date", "text", "boolean", "constant")
-AGGREGATIONS = ("SUM", "AVG", "COUNT", "COUNT DISTINCT", "MIN", "MAX", "NONE")
+AGGREGATIONS = ("SUM", "AVG", "MEDIAN", "COUNT", "COUNT DISTINCT", "MIN", "MAX", "NONE")
 EDITABLE_FIELDS = ("description", "synonyms", "aggregation")
 
 _DB_TIMEOUT = 30
@@ -762,10 +771,11 @@ _SEMANTIC_RULES = """أنت محلل بيانات خبير تصف جدولاً �
 {"purpose": "جملة واحدة عن غرض الجدول", "granularity": "ماذا يمثل كل صف", "quality_notes": ["ملاحظة جودة بيانات"],
  "columns": {"<اسم العمود حرفياً>": {"description": "معنى العمود التجاري", "unit": "الوحدة أو العملة أو فارغ",
  "synonyms": ["مرادف عربي أو إنجليزي"], "role": "id|category|measure|date|text|boolean|constant",
- "aggregation": "SUM|AVG|COUNT|COUNT DISTINCT|MIN|MAX|NONE", "warnings": ["تحذير استخدام"]}}}
+ "aggregation": "SUM|AVG|MEDIAN|COUNT|COUNT DISTINCT|MIN|MAX|NONE", "warnings": ["تحذير استخدام"]}}}
 3. استخدم أسماء الأعمدة حرفياً كما وردت وغطِّ كل عمود في القائمة. لا تخترع أعمدة.
 4. aggregation هي الطريقة الصحيحة لتجميع العمود: SUM للكميات والمبالغ القابلة للجمع، AVG للأسعار والمتوسطات،
-   COUNT DISTINCT للمعرفات التي تُعدّ، NONE لما لا يُجمّع (معرّفات، نسب مئوية، تواريخ، نصوص).
+   MEDIAN للقيم التي يكون الوسيط فيها أدق من المتوسط (توزيع منحرف أو قيم شاذة واضحة في الإحصاءات، مثل الرواتب
+   والأسعار)، COUNT DISTINCT للمعرفات التي تُعدّ، NONE لما لا يُجمّع (معرّفات، نسب مئوية، تواريخ، نصوص).
 5. أضف تحذيراً عند وجود فخ (مثل: عمود نسبة لا يُجمع، قيمة فارغة كثيرة، سعر وحدة وليس إجمالياً).
 6. اعتمد على الإحصاءات والعينات المعطاة فقط ولا تفترض معلومات خارجها. مرادفات حتى 5، بالعربية والإنجليزية معاً عند الإمكان.
 7. role وaggregation المقترحان يجب أن يتسقا مع الإحصاءات (مثلاً عمود نصي فريد بالكامل غالباً id)."""
@@ -775,8 +785,9 @@ _SEMANTIC_RULES_LITE = (
     'Describe a DB table for a SQL-writing system. JSON only:\n'
     '{"purpose","granularity","quality_notes":[],"columns":{"<name>":{"description","unit","synonyms":[],'
     '"role":"id|category|measure|date|text|boolean|constant",'
-    '"aggregation":"SUM|AVG|COUNT|COUNT DISTINCT|MIN|MAX|NONE","warnings":[]}}}\n'
+    '"aggregation":"SUM|AVG|MEDIAN|COUNT|COUNT DISTINCT|MIN|MAX|NONE","warnings":[]}}}\n'
     'Texts in Arabic. Cover EVERY column by exact name, invent none. SUM: additive amounts; AVG: prices; '
+    'MEDIAN: skewed values or clear outliers (mean vs median far apart); '
     'NONE: ids, %, dates, text. Warn on traps (%, nulls). Use only given stats; max 5 synonyms.'
 )
 
