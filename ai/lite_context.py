@@ -25,6 +25,20 @@ ai/lite_context.py
   knowledge_profile (اختياري): {"semantic": KnowledgeManager.get_semantic(),
   "profile": KnowledgeManager.get_profile()} — ويُقبل أيضاً ناتج أي منهما خاماً.
 
+🆕 تعزيز RAG الدلالي (المرحلة 1 — core/rag_index.py):
+-------------------------------------------------------
+معاملان اختياريان يستقبلان نتيجة rag_index.retrieve(kind="column") بعد تحققها من وجود
+الأعمدة في الـ schema، فيلتقط الاسترجاع الدلالي المرادفات واختلاف اللغة (مثل «إيراد» ↔
+net_amount) حيث تفشل المطابقة اللفظية:
+  - select_schema(..., rag_scores={table: {column: score}}): العمود المسترجَع يأخذ
+    _RAG_COLUMN_BONUS نقطة (نفس وزن مطابقة اسم العمود) فيدخل في حساب مطابقة الجدول
+    وفي أولوية الأعمدة عند القص. يبقى اللفظي أساساً والدلالي معزِّزاً، وعمود/جدول
+    غير موجود في الـ schema لا أثر له (الحلقات على الـ schema لا على المسترجَع).
+  - question_hints(..., rag_columns=[...]): سطر "Likely related columns" لأعمدة
+    استرجعها RAG ولم يلتقطها اللفظي (أسماؤها من الأعمدة المعروفة فقط).
+بدون هذين المعاملين (الافتراضي) السلوك كما كان بالضبط. ground_values وbuild_example لم
+تتغيّرا: تأريض القيم الدلالي مؤجَّل للمرحلة الثانية.
+
 ground_values — كيف تعمل
 --------------------------
 لكل عمود تصنيفي (core.value_resolver.is_categorical_column؛ تُستبعد
@@ -94,6 +108,10 @@ _PHONETIC_MIN_LEN = 3
 # حدود كاش الفهارس
 _INDEX_CACHE_MAX_ENTRIES = 128
 _INDEX_CACHE_MAX_VALUES = 300_000
+
+# 🆕 نقاط إضافية لعمود استرجعه RAG دلالياً: نفس وزن مطابقة اسم العمود في select_schema
+# (2 لكل كلمة مطابقة)، فيبقى اللفظي أساساً والدلالي معزِّزاً
+_RAG_COLUMN_BONUS = 2
 
 
 # ══════════════════════════════════════════════════════════════
@@ -472,6 +490,7 @@ def select_schema(
     knowledge_profile: Optional[dict] = None,
     max_tables: Optional[int] = None,
     max_columns: Optional[int] = None,
+    rag_scores: Optional[dict] = None,
 ) -> dict:
     """
     schema مقلَّص بنفس شكل db.get_schema(): {alias: {"columns", "sample"}}.
@@ -484,6 +503,11 @@ def select_schema(
     الأعمدة (حتى OLLAMA_MAX_COLUMNS_PER_TABLE لكل جدول): مطابقة السؤال،
     ثم مفاتيح الربط مع الجداول المختارة، ثم measure/date، ثم category، ثم
     الباقي — ويُستعاد ترتيبها الأصلي. العينة تُقتصر على الأعمدة المختارة.
+
+    🆕 rag_scores (اختياري): {table: {column: score}} — أعمدة استرجعها RAG دلالياً
+    (core/rag_index.retrieve بعد تحققها). كل عمود فيها يأخذ _RAG_COLUMN_BONUS نقطة
+    فوق المطابقة اللفظية، فيُحتسب مطابقاً في درجة جدوله ويتقدم عند قص الأعمدة. الحلقات
+    هنا على الـ schema الفعلي، فأي عمود/جدول غير موجود فيه لا أثر له. بدونه السلوك كما كان.
     """
     if not schema:
         return {}
@@ -503,6 +527,7 @@ def select_schema(
         sem_cols = (sem_tables.get(alias) or {}).get("columns") or {}
         prof_cols = (prof.get(alias) or {}).get("columns") or {}
         sem_table = (sem_tables.get(alias) or {}).get("table") or {}
+        rag_for_table = (rag_scores or {}).get(alias) or {}
 
         per_col, matched = {}, 0
         for col, ctype in cols.items():
@@ -511,6 +536,7 @@ def select_schema(
                 2 * _overlap(qtok, col)
                 + 2 * _overlap(qtok, " ".join(s.get("synonyms") or []))
                 + _overlap(qtok, s.get("description", ""))
+                + (_RAG_COLUMN_BONUS if col in rag_for_table else 0)
             )
             role = s.get("role") or (prof_cols.get(col) or {}).get("role") or _fallback_role(col, ctype)
             per_col[col] = (score, role)
@@ -673,11 +699,16 @@ def _iter_columns(columns) -> list:
 
 
 @trace_calls
-def question_hints(question: str, columns=None) -> list:
+def question_hints(question: str, columns=None, rag_columns=None) -> list:
     """
     تلميحات SQL قصيرة (إنجليزية، سطر لكل تلميح) من كلمات السؤال، تليها
     أسماء الأعمدة التي تطابق كلمات السؤال (لتُنسخ حرفياً).
     columns: قائمة أسماء، أو dict {table: أعمدة}، أو dict {col: type}.
+
+    🆕 rag_columns (اختياري): أسماء أعمدة استرجعها RAG دلالياً (من rag_index.retrieve بعد
+    تحققها). تُضاف في سطر منفصل "Likely related columns" لما لم يلتقطه اللفظي، وللأعمدة
+    الموجودة في columns فقط (لا اسم مخترَع)، فيقتنص النموذج مثل «إيراد» ← net_amount.
+    بدونه السلوك كما كان.
     """
     tokens = [n for _, n in _question_words(question) if n]
     hints = []
@@ -694,10 +725,22 @@ def question_hints(question: str, columns=None) -> list:
         hit = sum(1 for t in col_toks if any(_tok_match(q, t) for q in qtok))
         if hit and hit / len(col_toks) >= 0.5:
             scored.append((-hit / len(col_toks), pos, name))
+    shown: list = []
     if scored:
         scored.sort()
-        names = ", ".join('"' + n.replace('"', '""') + '"' for _, _, n in scored[:_MAX_MENTIONED_COLUMNS])
+        shown = [n for _, _, n in scored[:_MAX_MENTIONED_COLUMNS]]
+        names = ", ".join('"' + n.replace('"', '""') + '"' for n in shown)
         hints.append(f"Question words match these columns (copy names exactly): {names}")
+
+    if rag_columns:
+        known = set(_iter_columns(columns))
+        extra = [c for c in dict.fromkeys(str(c) for c in rag_columns)
+                 if c in known and c not in shown][:_MAX_MENTIONED_COLUMNS]
+        if extra:
+            names = ", ".join('"' + n.replace('"', '""') + '"' for n in extra)
+            hints.append(
+                "Likely related columns by meaning (use one only if it fits the question; "
+                f"copy names exactly): {names}")
     return hints
 
 

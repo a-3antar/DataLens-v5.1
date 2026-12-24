@@ -121,6 +121,25 @@ lite = المحرك OllamaEngine. النماذج المحلية لها نافذ�
 
   المُنشئ يقبل num_ctx (لحساب الميزانية؛ الافتراضي 4096) وgrounded
   ({table: {column: [قيم]}}). لا تغيير في أي سلوك لـ lite=False.
+
+🆕 أمثلة RAG — قسم [EXAMPLES] (core/rag_index.py):
+----------------------------------------------------
+المُنشئ يقبل examples (اختياري): قائمة {"question","sql","tables","columns"} من أمثلة SQL
+نجحت سابقاً واسترجعها rag_index.retrieve بعد تحققها (جداولها وأعمدتها بأنواعها وقيمها
+النصية). هنا تُرشَّح مرة أخرى بحسب الـ schema الذي يراه هذا الـ builder فقط (في lite:
+المقلَّص) فلا يُحقن مثال يشير إلى جدول/عمود غائب عن الـ prompt، ثم تُحقن في prompts مرحلتي
+SQL والخطة (بما فيها خطتا QA وStory) فقط — لا في الإجابة ولا السرد ولا الملخص: لا يدخل
+RAG أي مرحلة تكتب أرقاماً للمستخدم.
+  - lite: قسم [EXAMPLES] يحلّ محل [EXAMPLE] (مثال build_example العام) في الخانة نفسها
+    من الترتيب عند توفر أمثلة صالحة؛ وعند غيابها يبقى build_example كما كان. في الخطة
+    يُلفّ كل مثال كخطة JSON بهروب صحيح. الإسقاط تدريجي: يقلّ عدد الأمثلة مثالاً مثالاً
+    (حتى واحد) قبل أن تسقط الخانة كلها (EXAMPLES ← HINTS ← ...)، وتسقط الأمثلة دائماً قبل
+    قص الأعمدة فلا يتعايش مثال مع schema مقصوص. لا يُقتطع SQL مثال أبداً: يدخل كاملاً أو يسقط.
+  - السحابي: قسم [EXAMPLES] بعد DATA CONTEXT (الـ schema كامل فلا ترشيح إضافي).
+  - rag_columns (lite): أسماء الأعمدة المسترجَعة دلالياً تصل إلى lite_context.question_hints
+    فتُضاف كسطر في قسم HINTS (يسقط مع HINTS عند ضيق الميزانية)؛ وهي الإشارة المباشرة
+    للنموذج حين يحوي الـ schema عمودين متقاربين المعنى (مثل السليم واجمالي_وزن_السليم).
+  - بدون examples/rag_columns (الافتراضي) كل prompt مطابق حرفياً لما قبل هذه الإضافة.
 """
 
 
@@ -143,7 +162,7 @@ from config import (
     OLLAMA_ANSWER_ROWS, OLLAMA_HISTORY_QUESTIONS, OLLAMA_HISTORY_QUESTION_CHARS,
     OLLAMA_SUMMARY_MAX_CHARS, OLLAMA_KNOWLEDGE_MAX_CHARS,
     PROMPT_COLUMN_WHITELIST, PROMPT_FEWSHOT_ENABLED, PROMPT_RULES_REMINDER,
-    QA_FACTS_ENABLED,
+    QA_FACTS_ENABLED, RAG_EXAMPLES_K, RAG_EXAMPLE_MAX_CHARS,
 )
 from ai.lite_context import (
     select_schema, filter_relations, question_hints, build_example,
@@ -275,6 +294,16 @@ _LITE_PLAN_REMINDER = (
     "3. Output the JSON plan only (escape double quotes inside \"sql\" as \\\")."
 )
 
+# 🆕 ترويسات قسم [EXAMPLES] (أمثلة RAG) — نسخة SQL ونسخة الخطة (JSON)
+_EXAMPLES_HEADER_SQL = (
+    "Similar questions already answered correctly on this data "
+    "(copy the style, not the content; answer the real question):"
+)
+_EXAMPLES_HEADER_PLAN = (
+    "Similar questions already answered correctly on this data, shown as valid JSON plans "
+    "(copy the style, not the content; answer the real question):"
+)
+
 
 class PromptBuilder:
     """
@@ -299,6 +328,8 @@ class PromptBuilder:
         lite     : bool = False,
         num_ctx  : Optional[int] = None,
         grounded : Optional[dict] = None,
+        examples : Optional[list] = None,
+        rag_columns: Optional[list] = None,
     ):
         """
         schema    : من db.get_schema() — {alias: {columns, sample}} (في lite: الـ
@@ -308,6 +339,12 @@ class PromptBuilder:
         lite      : وضع خفيف لمحركات النماذج المحلية (Ollama) — راجع توثيق الوحدة.
         num_ctx   : (lite) نافذة سياق النموذج لحساب ميزانية الأحرف (الافتراضي 4096).
         grounded  : (lite) {table: {column: [قيم فعلية]}} من lite_context.ground_values.
+        examples  : 🆕 أمثلة SQL ناجحة من RAG — [{"question","sql","tables","columns"}]
+                    (راجع توثيق الوحدة). تُرشَّح بحسب الـ schema الذي يراه هذا الـ builder
+                    وتدخل prompts مرحلتي SQL والخطة فقط. None = السلوك السابق بالضبط.
+        rag_columns: 🆕 (lite) أسماء أعمدة استرجعها RAG دلالياً — تُمرَّر إلى
+                    lite_context.question_hints فيظهر سطر "Likely related columns" في HINTS
+                    (للأعمدة الموجودة في الـ schema الحالي فقط). None/[] = بلا تغيير.
         """
         self.schema    = schema
         self.relations = relations
@@ -315,6 +352,8 @@ class PromptBuilder:
         self.lite      = lite
         self.num_ctx   = max(2048, int(num_ctx)) if num_ctx else _DEFAULT_LITE_NUM_CTX
         self.grounded  = grounded or {}
+        self.examples  = examples or []
+        self.rag_columns = list(rag_columns or [])
 
     # ──────────────────────────────────────────────────────────
     #  بناء الـ Prompt الأساسي
@@ -366,6 +405,7 @@ class PromptBuilder:
             parts.append(self._section("SAMPLE DATA", sample_text))
 
         parts.extend(self._knowledge_parts(knowledge_context))
+        parts.extend(self._examples_parts("sql"))
         # 5. Result Type hint (اختياري)
         if result_type:
             parts.append(self._section("RESULT TYPE", self._build_result_hint(result_type)))
@@ -551,6 +591,76 @@ class PromptBuilder:
         return f"[{title}]\n{border}\n{content}"
 
     # ──────────────────────────────────────────────────────────
+    #  🆕 أمثلة RAG (قسم [EXAMPLES]) — مشتركة بين المسارين
+    # ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _example_fits(example: dict, schema: dict) -> bool:
+        """
+        هل كل جداول المثال وأعمدته موجودة في هذا الـ schema (المقلَّص في lite)؟
+        مثال يشير إلى ما لا يراه النموذج في SCHEMA/COLUMN NAMES يدفعه لتخمين أسماء.
+        """
+        columns = example.get("columns") or {}
+        tables = example.get("tables") or list(columns)
+        if not tables:
+            return False
+        for table in tables:
+            if table not in schema:
+                return False
+        for table, cols in columns.items():
+            have = (schema.get(table) or {}).get("columns")
+            if have is None or any(c not in have for c in cols):
+                return False
+        return True
+
+    @trace_calls
+    def _rag_examples_for(self, schema: dict) -> list:
+        """
+        الأمثلة الصالحة للحقن الآن: [{"question","sql"}] بترتيب الاسترجاع، حتى RAG_EXAMPLES_K،
+        بعد استبعاد ما لا يتسع له الـ schema أو يتجاوز RAG_EXAMPLE_MAX_CHARS (لا يُقتطع SQL).
+        """
+        out = []
+        limit = max(0, int(RAG_EXAMPLES_K))
+        for ex in self.examples or []:
+            sql = str(ex.get("sql", "")).strip()
+            question = " ".join(str(ex.get("question", "")).split())
+            if not sql or not question or len(sql) > int(RAG_EXAMPLE_MAX_CHARS):
+                continue
+            if not self._example_fits(ex, schema or {}):
+                continue
+            out.append({"question": question, "sql": sql})
+            if len(out) >= limit:
+                break
+        return out
+
+    @staticmethod
+    @trace_calls
+    def _examples_text(items: list, stage: str) -> str:
+        """
+        نص قسم الأمثلة: كل مثال «Q: السؤال» ثم SQL (مرحلة SQL) أو خطة JSON بهروب صحيح
+        لاقتباس SQL (مرحلة الخطة، بنفس صيغة _lite_example_text).
+        """
+        if not items:
+            return ""
+        if stage == "plan":
+            blocks = [
+                f"Q: {it['question']}\n" + json.dumps(
+                    {"queries": [{"title": "عنوان قصير", "sql": it["sql"]}]}, ensure_ascii=False)
+                for it in items
+            ]
+            return _EXAMPLES_HEADER_PLAN + "\n" + "\n".join(blocks)
+        blocks = [f"Q: {it['question']}\nSQL: {it['sql']}" for it in items]
+        return _EXAMPLES_HEADER_SQL + "\n" + "\n".join(blocks)
+
+    @trace_calls
+    def _examples_parts(self, stage: str) -> list:
+        """قسم [EXAMPLES] للمسار السحابي (قائمة فارغة لو لا أمثلة صالحة) — الـ schema كامل فلا ترشيح إضافي."""
+        items = self._rag_examples_for(self.schema or {})
+        if not items:
+            return []
+        return [self._section("EXAMPLES", self._examples_text(items, stage))]
+
+    # ──────────────────────────────────────────────────────────
     #  قواعد كتابة السرد النصي — مشتركة بين build_story وbuild_story_multi
     # ──────────────────────────────────────────────────────────
     #
@@ -700,6 +810,7 @@ class PromptBuilder:
         if sample_text:
             parts.append(self._section("SAMPLE DATA", sample_text))
         parts.extend(self._knowledge_parts(knowledge_context))
+        parts.extend(self._examples_parts("plan"))
         parts.append(self._section("QUESTION", question))
         parts.append("JSON PLAN:")
         prompt = "\n\n".join(parts)
@@ -942,6 +1053,7 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         if sample_text:
             parts.append(self._section("SAMPLE DATA", sample_text))
         parts.extend(self._knowledge_parts(self._limit_text(knowledge_context, _QA_PLAN_KNOWLEDGE_MAX_CHARS)))
+        parts.extend(self._examples_parts("plan"))
         summary_text = self._format_qa_summary(summary, False)
         if summary_text:
             parts.append(self._section("CONVERSATION SUMMARY", summary_text))
@@ -1181,6 +1293,8 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
         notes    : 🆕 قائمة نصوص ملاحظات من النظام عن استعلامات رجعت
                    بصفر صفوف بسبب عدم تطابق كتابة قيمة نصية (مع أقرب
                    القيم الموجودة فعلاً) — تُوضَع في قسم NOTES بعد DATA.
+
+        ⚠️ لا يدخل هذه المرحلة أي مثال أو سياق RAG أبداً (راجع توثيق الوحدة).
         """
         if answer_length not in QA_ANSWER_LENGTHS:
             answer_length = "short"
@@ -1517,13 +1631,22 @@ Rules:
     ) -> str:
         """
         يجمّع prompt مسار lite بالترتيب المحدد ويطبّق الميزانية (راجع توثيق الوحدة):
-        RULES ← SCHEMA ← COLUMN NAMES ← [DATA CONTEXT] ← VALUES ← HINTS ← EXAMPLE
+        RULES ← SCHEMA ← COLUMN NAMES ← [DATA CONTEXT] ← VALUES ← HINTS ← EXAMPLE(S)
         ← SUMMARY ← PREVIOUS QUESTIONS ← QUESTION ← REMINDER ← cue.
+
+        🆕 EXAMPLES (أمثلة RAG): لو وُجدت أمثلة صالحة لهذا الـ schema تحلّ محل EXAMPLE في
+        الخانة نفسها، وتُخفَّض تدريجياً (مثالاً مثالاً حتى واحد) قبل أن تسقط الخانة كلها.
         """
         schema = self.schema or {}
-        hints = question_hints(question, {t: (i or {}).get("columns", {}) for t, i in schema.items()}) \
+        hints = question_hints(question, {t: (i or {}).get("columns", {}) for t, i in schema.items()},
+                               rag_columns=self.rag_columns) \
             if schema else []
-        example = self._lite_example_text(schema, stage) if PROMPT_FEWSHOT_ENABLED and schema else ""
+        usable = self._rag_examples_for(schema) if schema else []
+        if usable:
+            example = self._examples_text(usable, stage)
+        else:
+            example = self._lite_example_text(schema, stage) if PROMPT_FEWSHOT_ENABLED and schema else ""
+        ex_state = {"n": len(usable)}
         summary_text = self._format_qa_summary(summary, True)
         history_text = self._format_qa_history(history, lite=True)
         knowledge = self._limit_text(knowledge_context, OLLAMA_KNOWLEDGE_MAX_CHARS)
@@ -1541,7 +1664,11 @@ Rules:
             if keep["hints"] and hints:
                 parts.append(self._lite_section("HINTS", "\n".join("• " + h for h in hints)))
             if keep["example"] and example:
-                parts.append(self._lite_section("EXAMPLE", example))
+                if usable:
+                    parts.append(self._lite_section(
+                        "EXAMPLES", self._examples_text(usable[:ex_state["n"]], stage)))
+                else:
+                    parts.append(self._lite_section("EXAMPLE", example))
             if keep["summary"] and summary_text:
                 parts.append(self._lite_section("SUMMARY", summary_text))
             if keep["previous"] and history_text:
@@ -1560,7 +1687,16 @@ Rules:
         cur_schema = schema
         prompt = render(cur_schema, keep, knowledge)
 
-        # ١) إسقاط أقسام السياق بالترتيب: EXAMPLE ← HINTS ← SUMMARY ← PREVIOUS
+        # ٠) أمثلة RAG: تخفيض تدريجي لعددها (حتى مثال واحد) قبل إسقاط الخانة كلها
+        if len(prompt) > budget and len(usable) > 1:
+            for n in range(len(usable) - 1, 0, -1):
+                ex_state["n"] = n
+                dropped.append(f"examples<={n}")
+                prompt = render(cur_schema, keep, knowledge)
+                if len(prompt) <= budget:
+                    break
+
+        # ١) إسقاط أقسام السياق بالترتيب: EXAMPLE(S) ← HINTS ← SUMMARY ← PREVIOUS
         if len(prompt) > budget:
             for name in ("example", "hints", "summary", "previous"):
                 if not present[name]:

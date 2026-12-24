@@ -18,6 +18,30 @@ core/knowledge_manager.py
   يُرفض. يُخزَّن معه الـ SQL ولقطة صغيرة من النتيجة.
 الطبقتان ب وج تُرسلان temperature=0.0 صراحةً ولا تعتمدان على إعدادات المشروع.
 
+🆕 طبقة RAG الدلالية (LAYER_RAG — ليست ضمن ALL_LAYERS):
+----------------------------------------------------------
+فهرسة أوصاف الأعمدة (من الطبقة ب: الوصف والمرادفات والدور والوحدة) وأمثلة SQL
+الناجحة السابقة في فهرس دلالي منفصل (core/rag_index.py → ملف rag.db بجوار
+project.db). تعمل في مهمة الخلفية نفسها بعد الطبقة ب (ThreadPoolExecutor نفسه،
+وcontextvars منقول بـ copy_context، وشريط التقدم نفسه) لأنها تستهلك أوصاف الطبقة ب.
+  - لا تُضاف إلى ALL_LAYERS عمداً: كل مستدعٍ حالي (مثل الواجهة) يمرّر ALL_LAYERS
+    افتراضياً، وإدراجها يغيّر ما يعرضه من طبقات. بدلاً من ذلك تُضيفها
+    request_refresh تلقائياً حين يكون RAG مفعَّلاً (rag_index.is_enabled()) وتُطلب أي
+    من الطبقات الثلاث؛ وعند الإيقاف يُحذف LAYER_RAG من الطلب بصمت فلا يتغير أي سلوك.
+  - لا تُخزَّن في knowledge_jobs.layers (يُقصى LAYER_RAG عند الكتابة) كي لا تواجه
+    الواجهة اسم طبقة لا تعرفه.
+  - فهرسة تدريجية: rag_index.sync_columns تعيد تضمين العمود الذي تغيّر نص وصفه فقط،
+    فتكرار المهمة بلا تغيير لا يكلّف تضميناً. لا تعتمد على stale/data_signature لأن
+    نص الوصف لا يحوي بيانات؛ وبقاء متجه قديم ضرره محدود لأن retrieve يتحقق من كل عمود
+    ومثال في الـ schema الحالي قبل أن يخرج.
+  - تنظيف الأمثلة: purge_invalid_examples ثم backfill_examples (chat_history وخلايا
+    اللوحات). أوصاف أعمدة جدول حُذف تبقى في rag.db بلا أثر (يُتحقق منها عند الاسترجاع)
+    ويحلّ محلها sync_columns لو عاد الجدول بنفس الاسم؛ لذلك لا يتدخل drop_for_table
+    ولا clear_all في rag.db (قد يُستدعى الأول عند تحديث الملف ولا يجوز أن يفقد أمثلة).
+  - build_context(rag_scores=...): الأعمدة المسترجعة دلالياً تأخذ نقطتين إضافيتين كمطابقة
+    اسم (نفس وزن select_schema) فتظهر في السياق وتتقدم عند اقتطاع الأعمدة.
+  - فشل الطبقة لا يُلغي ما أُنجز: يُسجَّل في errors فتنتهي المهمة partial.
+
 🆕 طرق التجميع (AGGREGATIONS):
 -------------------------------
 SUM | AVG | MEDIAN | COUNT | COUNT DISTINCT | MIN | MAX | NONE. أُضيفت MEDIAN
@@ -119,6 +143,8 @@ LAYER_PROFILE = "profile"
 LAYER_SEMANTIC = "semantic"
 LAYER_INSIGHT = "insight"
 ALL_LAYERS = (LAYER_PROFILE, LAYER_SEMANTIC, LAYER_INSIGHT)
+# 🆕 طبقة الفهرس الدلالي — خارج ALL_LAYERS عمداً (راجع توثيق الوحدة)
+LAYER_RAG = "rag"
 
 ROLES = ("id", "category", "measure", "date", "text", "boolean", "constant")
 AGGREGATIONS = ("SUM", "AVG", "MEDIAN", "COUNT", "COUNT DISTINCT", "MIN", "MAX", "NONE")
@@ -138,6 +164,10 @@ _LITE_BUDGET_RATIO = 0.85            # نفس ثوابت ai/prompt_builder (مي
 _LITE_MAX_CTX_FRACTION = 0.74
 _DEFAULT_LITE_NUM_CTX = 4096
 _LITE_COLUMN_TRIM_STEPS = (12, 8, 6)
+
+# 🆕 نقاط إضافية لعمود استرجعه RAG دلالياً في build_context (نفس وزن مطابقة اسم
+# العمود في ai/lite_context.select_schema، فيبقى اللفظي أساساً والدلالي معزِّزاً)
+_RAG_COLUMN_BONUS = 2
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS project_knowledge (
@@ -1248,6 +1278,89 @@ def _write_insights_lite(ai, results: dict, start: float) -> dict:
 
 
 # ══════════════════════════════════════════════════════════════
+#  🆕 طبقة RAG — فهرسة أوصاف الأعمدة وأمثلة SQL (core/rag_index.py)
+# ══════════════════════════════════════════════════════════════
+
+@trace_calls
+def _rag_enabled() -> bool:
+    """
+    هل RAG مفعَّل الآن؟ (core.rag_index.is_enabled: التجاوز المؤقت ثم config.RAG_ENABLED).
+    الاستيراد كسول وأي خلل يعني "معطَّل" — فلا يتأثر أي مسار عند غياب الوحدة.
+    """
+    try:
+        from core import rag_index
+        return bool(rag_index.is_enabled())
+    except Exception as e:
+        logger.debug("rag unavailable: %s", e)
+        return False
+
+
+@trace_calls
+def _public_layers(layers) -> list:
+    """الطبقات كما تُخزَّن في knowledge_jobs (بلا LAYER_RAG — راجع توثيق الوحدة)."""
+    return sorted(l for l in layers if l != LAYER_RAG)
+
+
+@trace_calls
+def _rag_column_docs(rag_index, schema_cols: dict, sem_cols: dict, prof_cols: dict) -> list:
+    """
+    وصف كل عمود موجود فعلاً في الـ schema الحالي للتضمين: وصف الطبقة ب ومرادفاتها ووحدتها
+    (إن وُجدت) وإلا دور العمود من البروفايل فقط. لا قيم ولا إحصاءات ولا أرقام في النص.
+    """
+    docs = []
+    for col in schema_cols:
+        s = sem_cols.get(col) or {}
+        role = s.get("role") or (prof_cols.get(col) or {}).get("role", "")
+        docs.append({"column": col, "text": rag_index.build_column_text(
+            col, description=s.get("description", ""), synonyms=s.get("synonyms") or [],
+            role=role, unit=s.get("unit", ""))})
+    return docs
+
+
+@trace_calls
+def _layer_rag(db, km, tables: list, send_values: bool) -> dict:
+    """
+    فهرسة RAG في مهمة الخلفية (تحمّل المضمِّن بحجب): أعمدة الجداول المطلوبة بالتدريج،
+    ثم تنظيف الأمثلة التي لم تعد صالحة للـ schema، ثم استعادة أمثلة من السجل وخلايا اللوحات.
+    لا ترمي استثناءً: ترجع {"ok", "error"} وأخطاء الجداول تُجمع في error.
+    """
+    from core import rag_index
+
+    if not rag_index.is_enabled():
+        return {"ok": True, "error": ""}
+    emb = rag_index.get_embedder()
+    if emb is None:
+        return {"ok": False, "error": "RAG: قيمة RAG_EMBED_MODEL غير مفهومة"}
+    emb.warmup()
+    if emb.failed:
+        return {"ok": False, "error": "RAG: المضمِّن غير متاح (غالباً مكتبة sentence-transformers غير مثبَّتة — راجع اللوج)"}
+
+    schema = db.get_schema()
+    if not schema:
+        return {"ok": True, "error": ""}
+    sem = km.get_semantic()["tables"]
+    prof = km.get_profile()
+
+    errors = []
+    for alias, info in schema.items():
+        if alias not in tables:
+            continue
+        docs = _rag_column_docs(
+            rag_index, (info or {}).get("columns") or {},
+            (sem.get(alias) or {}).get("columns") or {},
+            (prof.get(alias) or {}).get("columns") or {})
+        st = rag_index.sync_columns(db.db_path, alias, docs, embedder=emb)
+        if st["error"]:
+            errors.append(f"{alias}: {st['error']}")
+
+    removed = rag_index.purge_invalid_examples(db.db_path, schema)
+    bf = rag_index.backfill_examples(db, schema, send_values=send_values, embedder=emb)
+    logger.info("RAG layer done: columns synced for %d table(s), examples purged=%d, backfill=%s",
+                len([a for a in schema if a in tables]), removed, bf)
+    return {"ok": not errors, "error": "؛ ".join(errors)}
+
+
+# ══════════════════════════════════════════════════════════════
 #  KnowledgeManager — القراءة والتحرير وبناء السياق
 # ══════════════════════════════════════════════════════════════
 
@@ -1481,12 +1594,18 @@ class KnowledgeManager:
     @trace_calls
     def build_context(self, question: str, schema: Optional[dict] = None,
                       max_chars: int = KNOWLEDGE_CONTEXT_MAX_CHARS, mode: str = "sql",
-                      filtered: bool = False, ignore_setting: bool = False) -> str:
+                      filtered: bool = False, ignore_setting: bool = False,
+                      rag_scores: Optional[dict] = None) -> str:
         """
         نص معرفة مضغوط ضمن max_chars للـ prompt، أو "" (بصمت) إن لم توجد معرفة أو
         عُطّل use_knowledge أو حدث أي خلل.
         mode: sql (أوصاف أعمدة + قيم فئوية + تعليمات تجميع) | answer (ملخص عام +
         أغراض الجداول + insights ذات الصلة) | plan (مثل sql بلا insights، لتخطيط الطبقة ج).
+
+        🆕 rag_scores (اختياري): {table: {column: score}} — أعمدة استرجعها RAG دلالياً
+        (core/rag_index.retrieve، والتحقق من وجودها تم هناك). كل عمود فيها يأخذ
+        _RAG_COLUMN_BONUS نقطة فوق المطابقة اللفظية فيظهر في السياق ويتقدم عند الاقتطاع
+        (وفي mode=answer يُعدّ مطابقاً). بدونه (الافتراضي) السلوك السابق بلا أي فرق.
         """
         try:
             settings = self.db.get_settings()
@@ -1500,6 +1619,7 @@ class KnowledgeManager:
             if not aliases:
                 return ""
             qtok = _tokens(question)
+            rag_cols = rag_scores or {}
 
             @trace_calls
             def score(*texts) -> int:
@@ -1512,9 +1632,11 @@ class KnowledgeManager:
             for pos, a in enumerate(aliases):
                 st = sem["tables"].get(a, {"table": {}, "columns": {}})
                 cols = {}
+                rag_for_table = rag_cols.get(a) or {}
                 for c, cp in prof.get(a, {"columns": {}})["columns"].items():
                     s = st["columns"].get(c, {})
-                    cols[c] = score(c, " ".join(s.get("synonyms", [])), s.get("description", ""))
+                    cols[c] = score(c, " ".join(s.get("synonyms", [])), s.get("description", "")) \
+                        + (_RAG_COLUMN_BONUS if c in rag_for_table else 0)
                 tscore = score(a, (st["table"] or {}).get("purpose", "")) + (max(cols.values()) if cols else 0)
                 scored.append((-tscore, pos, a, cols))
             scored.sort()
@@ -1639,8 +1761,16 @@ def request_refresh(db, ai, layers=ALL_LAYERS, force: bool = False, tables=None,
     ai: AIManager مبني في الـ main thread (build_ai_manager(db)) أو None (الطبقة أ فقط).
     tables: None = كل الجداول، وإلا مجموعة aliases.
     طلب أثناء مهمة جارية لنفس المشروع يُدمج كطلب معلَّق ويُنفَّذ بعدها.
+
+    🆕 LAYER_RAG: تُضاف تلقائياً حين RAG مفعَّل وتُطلب أي طبقة أخرى، ويُحذف من الطلب
+    بصمت عند إيقافه — فلا يتغير أي سلوك سابق (راجع توثيق الوحدة).
     """
-    layers = {l for l in layers if l in ALL_LAYERS}
+    layers = {l for l in layers if l in ALL_LAYERS or l == LAYER_RAG}
+    rag_on = _rag_enabled()
+    if rag_on and layers & set(ALL_LAYERS):
+        layers.add(LAYER_RAG)
+    if not rag_on:
+        layers.discard(LAYER_RAG)
     if not layers:
         return {"ok": False, "error": "لم يُحدَّد أي طبقة"}
     if not db.get_files():
@@ -1665,7 +1795,7 @@ def request_refresh(db, ai, layers=ALL_LAYERS, force: bool = False, tables=None,
         if key in _ACTIVE:
             _PENDING[key] = _merge_requests(_PENDING.get(key), req)
             _job_write(db, "UPDATE knowledge_jobs SET pending_json=? WHERE project_id=?",
-                       (_dumps({"layers": sorted(_PENDING[key]["layers"]), "force": _PENDING[key]["force"]}), db.project_id))
+                       (_dumps({"layers": _public_layers(_PENDING[key]["layers"]), "force": _PENDING[key]["force"]}), db.project_id))
             return {"ok": True, "queued": True}
         _ACTIVE.add(key)
     try:
@@ -1714,7 +1844,7 @@ def _write_job_start(db, req: dict) -> None:
             "INSERT OR REPLACE INTO knowledge_jobs (project_id, state, stage, progress_done, progress_total,"
             " started_at, finished_at, error, layers, triggered_by, pending_json)"
             " VALUES (?, 'running', 'في الانتظار', 0, 0, ?, '', '', ?, ?, '')",
-            (db.project_id, _now(), _dumps(sorted(req["layers"])), req["triggered_by"]))
+            (db.project_id, _now(), _dumps(_public_layers(req["layers"])), req["triggered_by"]))
 
 
 @trace_calls
@@ -1777,6 +1907,8 @@ def _execute(req: dict) -> dict:
     errors, produced = list(req["notes"]), 0
     want_a, want_b = LAYER_PROFILE in layers, LAYER_SEMANTIC in layers and ai is not None
     want_c = LAYER_INSIGHT in layers and ai is not None and send_values
+    # 🆕 لا تحتاج طبقة RAG إلى AI (المضمِّن محلي)؛ وتُتحقق حالة التفعيل ثانيةً وقت التنفيذ
+    want_rag = LAYER_RAG in layers and _rag_enabled()
     if LAYER_INSIGHT in layers and ai is not None and not send_values:
         errors.append("الطبقة ج معطّلة: إعداد إرسال القيم للـ AI مُوقَف")
     start = time.monotonic()
@@ -1784,7 +1916,8 @@ def _execute(req: dict) -> dict:
     state = km.table_state()
     a_tables = [a for a in aliases if (want_a and a in target) or
                 ((want_a or want_b or want_c) and not state.get(a, {}).get("profile"))]
-    prog = _Progress(db, len(a_tables) + (len(target) + 1 if want_b else 0) + (1 if want_c else 0))
+    prog = _Progress(db, len(a_tables) + (len(target) + 1 if want_b else 0) + (1 if want_c else 0)
+                     + (1 if want_rag else 0))
     prog.step("الطبقة أ: البروفايل الإحصائي", advance=False)
 
     for a in a_tables:
@@ -1809,7 +1942,8 @@ def _execute(req: dict) -> dict:
         state = km.table_state()
         b_tables = [a for a in target if state.get(a, {}).get("profile") and
                     (force or not state[a]["semantic"] or state[a]["semantic_stale"])]
-        prog.step("الطبقة ب: الوصف الدلالي", advance=False, total=prog.done + len(b_tables) + 1 + (1 if want_c else 0))
+        prog.step("الطبقة ب: الوصف الدلالي", advance=False,
+                  total=prog.done + len(b_tables) + 1 + (1 if want_c else 0) + (1 if want_rag else 0))
         prof = km.get_profile()
         workers = 1 if settings.get("ai_engine") == "ollama" else 2
         written = 0
@@ -1849,6 +1983,20 @@ def _execute(req: dict) -> dict:
             else:
                 errors.append(f"ملخص المشروع: {r['error']}"[:300])
         prog.step("الطبقة ب — ملخص المشروع")
+
+    # 🆕 طبقة RAG بعد الطبقة ب (تستهلك أوصاف الأعمدة منها) وقبل الطبقة ج (الأطول زمناً)
+    if want_rag:
+        prog.step("RAG: الفهرس الدلالي", advance=False)
+        try:
+            r = _layer_rag(db, km, target, send_values)
+            if r["ok"]:
+                produced += 1
+            else:
+                errors.append(r["error"][:300])
+        except Exception as e:
+            logger.exception("layer RAG failed")
+            errors.append(f"RAG: {e}"[:300])
+        prog.step("RAG: الفهرس الدلالي")
 
     if want_c:
         need = force or not km.get_insights() or km.is_stale()

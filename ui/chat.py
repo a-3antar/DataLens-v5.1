@@ -85,6 +85,17 @@ project.db بنفس chat_id)، ثم st.rerun() — فلا يُعاد استدع�
 وبقية شروطه كما هي. أثناء انتظار الاختيار لا يُرسم جسم النتيجة (لا
 بيانات أصلاً)، وحالة not_found تُظهر رسالة بدل اقتراحات وهمية.
 
+🆕 السياق الدلالي (RAG) في بطاقة السؤال:
+-------------------------------------------
+عند تفعيل RAG (ai/ai_manager.py + core/rag_index.py) تحمل النتيجة المفتاح "rag":
+{"columns": [{"ref","score","ambiguous"}], "examples": [{"ref","score","question","sql"}]}
+— ما استُرجع لهذا السؤال. تعرضه _render_rag_block داخل الـ expander الموحَّد
+(«SQL والبيانات المستخدمة...») بعد البيانات المستخدمة: أسماء الأعمدة المرتبطة بالسؤال
+بالمعنى (مع الدرجة وعلامة التقارب مع غيرها) وأسئلة سابقة مشابهة مع SQLها، ليفهم المستخدم
+لماذا اختار النموذج أعمدة بعينها. Streamlit لا يسمح بتداخل expanders، فيُرسم القسم بلا
+expander داخلي. وسطر caption قصير خارج الـ expander يلخّص العدد. بدون المفتاح (RAG موقوف،
+وهو الافتراضي) لا يظهر شيء ولا يتغير أي سلوك. السياق للفهم فقط: كل رقم في الإجابة من DuckDB.
+
 لا تغيير على أي من ai.ai_manager.AIManager.tell_story/answer_question ولا
 على core.query_engine — فقط طبقة العرض.
 """
@@ -92,6 +103,7 @@ project.db بنفس chat_id)، ثم st.rerun() — فلا يُعاد استدع�
 
 from core.logger_config import trace_calls
 
+import re
 import uuid
 import html
 import hashlib
@@ -718,6 +730,12 @@ def _render_qa_card(db, ai, settings: dict, item: dict) -> None:
                     if query_index < len(used_queries):
                         st.divider()
 
+            rag = result.get("rag")
+            if rag:
+                if has_sql or used_queries:
+                    st.divider()
+                _render_rag_block(rag)
+
             _render_send_to_report_form(db, item)
 
         st.markdown(
@@ -740,6 +758,11 @@ def _render_qa_card(db, ai, settings: dict, item: dict) -> None:
             st.error(f"فشل الاستعلام: {result.get('error')}")
         else:
             st.caption(f"عدد المحاولات: {result.get('tries')} | عدد الصفوف: {result.get('rows')}")
+            rag_info = result.get("rag")
+            if rag_info:
+                st.caption(
+                    f"🧩 سياق دلالي: {len(rag_info.get('columns') or [])} عمود، "
+                    f"{len(rag_info.get('examples') or [])} مثال (التفاصيل في القسم المطوي أعلاه)")
             if result.get("auto_fixes"):
                 fixes_text = "، ".join(f"«{f['from']}» → «{f['to']}»" for f in result["auto_fixes"])
                 st.caption(f"✏️ تم تصحيح اسم عمود تلقائياً: {fixes_text}")
@@ -754,6 +777,47 @@ def _render_qa_card(db, ai, settings: dict, item: dict) -> None:
             # أثناء انتظار اختيار المستخدم لا توجد بيانات تُعرض (0 صف)
             if not (resolution and resolution.get("status") == "needs_choice"):
                 _render_answer_body(settings, result, result_type, chart_type, key_prefix=item["id"])
+
+
+# ══════════════════════════════════════════════════════════════
+#  🆕 السياق الدلالي (RAG) — ما استُرجع للسؤال
+# ══════════════════════════════════════════════════════════════
+
+# رموز Markdown التي تُهرَّب في نص حر (سؤال سابق) كي لا يُفسَّر تنسيقاً
+_MD_SPECIAL_RE = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~])")
+
+
+def _md_escape(text) -> str:
+    """تهريب رموز Markdown في نص حر حتى يظهر كما كُتب."""
+    return _MD_SPECIAL_RE.sub(r"\\\1", str(text))
+
+
+@trace_calls
+def _render_rag_block(rag: dict) -> None:
+    """
+    قسم "السياق الدلالي المستخدم" داخل الـ expander الموحَّد لبطاقة السؤال: الأعمدة المرتبطة
+    بالسؤال بالمعنى (الدرجة + علامة التقارب مع غيرها) ثم أسئلة سابقة مشابهة وSQLها.
+    بلا expander داخلي (Streamlit لا يسمح بتداخل expanders). rag = result["rag"].
+    """
+    columns = rag.get("columns") or []
+    examples = rag.get("examples") or []
+    if not columns and not examples:
+        return
+
+    st.markdown("**السياق الدلالي المستخدم (RAG)**")
+    if columns:
+        lines = []
+        for c in columns:
+            note = " — متقارب مع عمود آخر" if c.get("ambiguous") else ""
+            lines.append(f"• `{c.get('ref', '')}` ({float(c.get('score', 0)):.2f}){note}")
+        st.markdown("أعمدة مرتبطة بالسؤال من حيث المعنى:\n\n" + "\n\n".join(lines))
+    if examples:
+        st.markdown("أسئلة سابقة مشابهة:")
+        for ex in examples:
+            st.markdown(f"• «{_md_escape(ex.get('question', ''))}» ({float(ex.get('score', 0)):.2f})")
+            if ex.get("sql"):
+                st.code(ex["sql"], language="sql")
+    st.caption("للتوضيح فقط: هذا السياق يساعد النموذج على فهم السؤال وكتابة الاستعلام، وكل الأرقام تأتي من DuckDB.")
 
 
 # ══════════════════════════════════════════════════════════════

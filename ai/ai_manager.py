@@ -144,6 +144,27 @@ SequenceMatcher (≥ 0.8) لا أول مقبول، تعادل مرشحين → �
 النافذة (الفهرس n − W − 1)؛ وقبل أن يخرج أي دور يُرجع {"skipped": True}
 بلا استدعاء AI. Ollama (W=1): يتخطى بعد الجواب الأول ويدمج الدور الأول بعد
 الثاني. السحابي (W=10): يتخطى حتى الجواب الحادي عشر.
+
+🆕 طبقة RAG الدلالية (core/rag_index.py) — الربط:
+---------------------------------------------------
+_rag_context(question, schema, dashboard_id) يسترجع أوصاف أعمدة وأمثلة SQL مشابهة
+(rag_index.retrieve، وقد تحققت من وجود الأعمدة والأمثلة وقيمها بحسب بيانات اللوحة)
+ويُمرَّر ناتجه إلى:
+  - _lite_context → select_schema(rag_scores): الأعمدة المسترجَعة تُقدَّم في الـ schema المقلَّص.
+  - PromptBuilder(examples, rag_columns): قسم [EXAMPLES] وسطر "Likely related columns".
+  - _knowledge_context → KnowledgeManager.build_context(rag_scores): تعزيز أعمدة السياق
+    (لمرحلتي sql/plan فقط).
+حدود صارمة: RAG يدخل prompts مرحلتي SQL والخطة فقط — لا الإجابة ولا السرد ولا الملخص
+(استدعاءات _knowledge_context بوضع "answer" لا تمرّر rag أبداً) — فكل رقم في أي إجابة يأتي
+من DuckDB. و_rag_context ترجع {} عند الإيقاف (RAG_ENABLED=False أو التجاوز المؤقت) أو عند
+أي خلل (يُسجَّل) فيبقى المسار القديم بالضبط.
+الالتقاط: _capture_example(...) بعد نجاح استعلام بنتيجة غير فارغة (ask؛ والاستعلام الأول
+من answer_question لأنه الذي يجيب السؤال مباشرة) يُرسَل إلى خيط خلفية مستقل (executor بعامل
+واحد مع copy_context) فلا يتأخر الرد بسبب التضمين. أخطاؤه تُسجَّل فقط.
+التتبّع: result["rag"] (عند الاستخدام فقط) = {"columns": [{"ref","score","ambiguous"}],
+"examples": [{"ref","score","question","sql"}]} — ما استُرجع لهذا السؤال (قد يستبعد
+PromptBuilder منه ما لا يتسع له schema الـ prompt)، وهو ما تقرؤه الواجهة وأداة القياس،
+وكذلك self.last_rag_trace.
 """
 
 from core.logger_config import trace_calls
@@ -152,6 +173,8 @@ import re
 import json
 import time
 import logging
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from typing import Optional
 
@@ -210,6 +233,11 @@ _MISSING_COL_FROM_RE = re.compile(r'Referenced column "([^"]+)" not found', re.I
 _PLAN_ITEM_RE = re.compile(
     r'"title"\s*:\s*"(.*?)"\s*,\s*"sql"\s*:\s*"(.*?)"\s*\}', re.DOTALL
 )
+
+# 🆕 خيط خلفية واحد لالتقاط أمثلة RAG بعد نجاح الاستعلامات (التضمين حاجب فلا يُنفَّذ في
+# مسار الرد). عامل واحد يكفي: الالتقاط خفيف ومتسلسل، ولا يزاحم مهام knowledge_manager.
+_RAG_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-capture")
+
 
 @trace_calls
 def _is_effectively_empty(df) -> bool:
@@ -339,6 +367,8 @@ class AIManager:
         self.story_max_total_wait_seconds = story_max_total_wait_seconds or None
         self.story_timeout = story_timeout or STORY_TIMEOUT_SECONDS
         self.qe          = QueryEngine(db)
+        # 🆕 آخر ما استرجعه RAG لآخر سؤال (None عند الإيقاف/عدم وجود شيء) — راجع _rag_context
+        self.last_rag_trace: Optional[dict] = None
 
     # ──────────────────────────────────────────────────────────
     #  🆕 وضع Ollama المحلي: مساعدات الحرارة والسقوف والنافذة
@@ -407,15 +437,122 @@ class AIManager:
             logger.debug("knowledge profile skipped: %s", e)
             return None
 
+    # ──────────────────────────────────────────────────────────
+    #  🆕 طبقة RAG الدلالية: الاسترجاع والالتقاط (راجع توثيق الوحدة)
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def _rag_on(self) -> bool:
+        """هل RAG مفعَّل الآن؟ الاستيراد كسول وأي خلل = معطَّل (لا يتأثر أي مسار عند غياب الوحدة)."""
+        try:
+            from core import rag_index
+            return bool(rag_index.is_enabled())
+        except Exception as e:
+            logger.debug("rag unavailable: %s", e)
+            return False
+
+    @trace_calls
+    def _rag_send_values(self) -> bool:
+        """knowledge_send_values_to_ai: لو False لا تُحقن أمثلة فيها قيم ولا تُلتقط."""
+        try:
+            return bool(self.db.get_settings().get("knowledge_send_values_to_ai", True))
+        except Exception:
+            return True
+
+    @trace_calls
+    def _rag_context(self, question: str, schema: dict, dashboard_id: Optional[str] = None) -> dict:
+        """
+        استرجاع RAG لسؤال (أعمدة + أمثلة SQL، متحقَّق منها) أو {} عند الإيقاف/عدم وجود شيء/أي خلل
+        (يُسجَّل ولا يكسر العملية). المفاتيح:
+          column_scores : {table: {column: score}} — لـ select_schema وbuild_context
+          columns       : [أسماء الأعمدة بترتيب الاسترجاع بلا تكرار] — لتلميح question_hints
+          examples      : [{"question","sql","tables","columns"}] — لـ PromptBuilder
+          trace         : ما تعرضه الواجهة وأداة القياس (راجع توثيق الوحدة)
+        الاسترجاع يرى بيانات اللوحة عبر table_getter (فلا تظهر قيمة خارج فلتر اللوحة في الأمثلة).
+        """
+        self.last_rag_trace = None
+        try:
+            from core import rag_index
+            if not rag_index.is_enabled():
+                return {}
+            hits = rag_index.retrieve(
+                self.db.db_path, question, ("column", "example"), schema=schema,
+                table_getter=lambda alias: self.qe.get_table(alias, dashboard_id),
+                send_values=self._rag_send_values(),
+            )
+            if not hits:
+                return {}
+
+            column_scores: dict = {}
+            columns: list = []
+            examples: list = []
+            trace = {"columns": [], "examples": []}
+            for h in hits:
+                if h.kind == "column":
+                    column_scores.setdefault(h.table, {})[h.column] = h.score
+                    if h.column not in columns:
+                        columns.append(h.column)
+                    trace["columns"].append({
+                        "ref": f"{h.table}.{h.column}", "score": round(h.score, 3),
+                        "ambiguous": bool(h.ambiguous)})
+                elif h.kind == "example":
+                    p = h.payload
+                    examples.append({
+                        "question": p.get("question", ""), "sql": p.get("sql", ""),
+                        "tables": p.get("tables") or [], "columns": p.get("columns") or {}})
+                    trace["examples"].append({
+                        "ref": h.ref, "score": round(h.score, 3),
+                        "question": p.get("question", ""), "sql": p.get("sql", "")})
+            self.last_rag_trace = trace
+            return {"column_scores": column_scores, "columns": columns,
+                    "examples": examples, "trace": trace}
+        except Exception as e:
+            logger.warning("RAG context failed — using the lexical path only: %s", e)
+            self.last_rag_trace = None
+            return {}
+
+    @trace_calls
+    def _capture_example(self, question: str, sql: str, df, schema: dict,
+                         dashboard_id: Optional[str] = None) -> None:
+        """
+        التقاط (سؤال → SQL) نجح بنتيجة غير فارغة كمثال RAG مستقبلي، في خيط خلفية مستقل
+        (التضمين حاجب). لا يرمي استثناءً أبداً. النتيجة الفارغة فعلياً لا تُلتقط (غالباً
+        استعلام خاطئ نجح تنفيذه فقط).
+        """
+        try:
+            if not sql or not self._rag_on() or _is_effectively_empty(df):
+                return
+            send_values = self._rag_send_values()
+            db_path = self.db.db_path
+            _RAG_EXECUTOR.submit(
+                contextvars.copy_context().run, self._capture_job,
+                db_path, question, sql, schema, send_values)
+        except Exception as e:
+            logger.debug("rag capture skipped: %s", e)
+
+    @staticmethod
+    def _capture_job(db_path, question: str, sql: str, schema: dict, send_values: bool) -> None:
+        """جسم مهمة الالتقاط في الخلفية (يحمّل المضمِّن بحجب عند أول استخدام)."""
+        try:
+            from core import rag_index
+            r = rag_index.add_example(db_path, question, sql, schema, source="live",
+                                      send_values=send_values)
+            logger.debug("rag capture: %s", r)
+        except Exception as e:
+            logger.warning("rag capture failed: %s", e)
+
     @trace_calls
     def _lite_context(self, question: str, schema: dict, relations: list,
-                      dashboard_id: Optional[str] = None) -> tuple:
+                      dashboard_id: Optional[str] = None, rag: Optional[dict] = None) -> tuple:
         """
         (schema_مقلَّص, علاقات_مقلَّصة, قيم_مؤسَّسة) لمسار lite. فشل أي جزء
         يُسجَّل ويرجع للـ schema الكامل بلا تأريض — لا يكسر العملية.
+        rag (اختياري): ناتج _rag_context — أعمدته المسترجَعة دلالياً تتقدم في select_schema.
         """
         try:
-            sub = select_schema(schema, question, relations, self._knowledge_profile())
+            sub = select_schema(
+                schema, question, relations, self._knowledge_profile(),
+                rag_scores=(rag or {}).get("column_scores"))
             rels = filter_relations(relations, sub)
             grounded = ground_values(
                 question,
@@ -431,14 +568,22 @@ class AIManager:
 
     @trace_calls
     def _make_builder(self, question: str, schema: dict, relations: list,
-                      ai_rules: Optional[str], dashboard_id: Optional[str] = None) -> PromptBuilder:
-        """PromptBuilder للمحرك الحالي: عادي للسحابي، وlite مقلَّص ومؤسَّس لـ Ollama."""
+                      ai_rules: Optional[str], dashboard_id: Optional[str] = None,
+                      rag: Optional[dict] = None) -> PromptBuilder:
+        """
+        PromptBuilder للمحرك الحالي: عادي للسحابي، وlite مقلَّص ومؤسَّس لـ Ollama.
+        rag (اختياري): ناتج _rag_context — أمثلته تدخل قسم EXAMPLES، وأعمدته المسترجَعة
+        سطر Likely related columns (lite). بدونه (أو {}) السلوك السابق بالضبط.
+        """
+        examples = (rag or {}).get("examples") or None
         if not self._is_local():
-            return PromptBuilder(schema=schema, relations=relations, ai_rules=ai_rules)
-        sub, rels, grounded = self._lite_context(question, schema, relations, dashboard_id)
+            return PromptBuilder(schema=schema, relations=relations, ai_rules=ai_rules,
+                                 examples=examples)
+        sub, rels, grounded = self._lite_context(question, schema, relations, dashboard_id, rag)
         return PromptBuilder(
             schema=sub, relations=rels, ai_rules=ai_rules,
             lite=True, num_ctx=self._num_ctx(), grounded=grounded,
+            examples=examples, rag_columns=(rag or {}).get("columns") or None,
         )
 
     @staticmethod
@@ -464,12 +609,19 @@ class AIManager:
 
     @trace_calls
     def _knowledge_context(self, question: str, schema: Optional[dict], mode: str,
-                           dashboard_id: Optional[str] = None) -> Optional[str]:
-        """سياق معرفة المشروع للـ prompt (None بصمت عند غيابه أو أي فشل)."""
+                           dashboard_id: Optional[str] = None,
+                           rag: Optional[dict] = None) -> Optional[str]:
+        """
+        سياق معرفة المشروع للـ prompt (None بصمت عند غيابه أو أي فشل).
+        rag (اختياري): أعمدته المسترجَعة دلالياً تتقدم في السياق — لمرحلتي sql/plan فقط؛
+        وضع "answer" لا يتأثر بـ RAG أبداً (راجع توثيق الوحدة).
+        """
         try:
             kwargs = {"mode": mode, "filtered": bool(dashboard_id)}
             if self._is_local():
                 kwargs["max_chars"] = OLLAMA_KNOWLEDGE_MAX_CHARS
+            if rag and mode in ("sql", "plan") and rag.get("column_scores"):
+                kwargs["rag_scores"] = rag["column_scores"]
             return KnowledgeManager(self.db).build_context(question, schema, **kwargs) or None
         except Exception as e:
             logger.debug("knowledge context skipped: %s", e)
@@ -526,6 +678,7 @@ class AIManager:
             "tries"      : عدد المحاولات الفعلي,
             "value_fixes"     : [...]  ← (اختياري) قيم صُحّحت تلقائياً (قبل التنفيذ و/أو بعد نتيجة فارغة),
             "value_resolution": {...}  ← (اختياري) اقتراحات تنتظر اختيار المستخدم,
+            "rag"        : {...}       ← (اختياري، عند استخدام RAG) ما استُرجع: columns/examples,
             "error"      : "...",              ← عند الفشل
             "error_type" : "auth"|"rate_limit"|"transient"|"other",
         }
@@ -544,11 +697,12 @@ class AIManager:
                 "tries": 0,
             }
 
-        builder = self._make_builder(question, schema, relations, ai_rules, dashboard_id)
+        rag = self._rag_context(question, schema, dashboard_id)
+        builder = self._make_builder(question, schema, relations, ai_rules, dashboard_id, rag)
         prompt = builder.build(
             question, result_type,
             knowledge_context=self._knowledge_context(
-                question, self._kn_schema(builder, schema), "sql", dashboard_id),
+                question, self._kn_schema(builder, schema), "sql", dashboard_id, rag),
         )
         # نحتفظ بالـ prompt الأساسي؛ كل محاولة تصحيح تبدأ منه ولا تراكم
         # رسائل الأخطاء السابقة داخل سياق يتضخم مع كل محاولة.
@@ -643,6 +797,12 @@ class AIManager:
                 # — وليس خطأ SQL) → Smart Value Resolver
                 if resolve_values and _is_effectively_empty(run_result["df"]):
                     result = self._resolve_zero_rows(result, dashboard_id)
+                if rag:
+                    result["rag"] = rag["trace"]
+                # 🆕 التقاط المثال بعد استقرار النتيجة النهائية (قد يكون SQL صُحّح فعلاً)؛
+                # الفارغ فعلياً لا يُلتقط ولا ما ينتظر اختيار المستخدم
+                if "value_resolution" not in result:
+                    self._capture_example(question, result["sql"], result["df"], schema, dashboard_id)
                 return result
 
             last_error = run_result["error"]
@@ -726,7 +886,7 @@ class AIManager:
             • interactive → لا تغيير (يُترك مسار value_resolution بعد النتيجة).
             • غير تفاعلي → لكل عنصر أفضل مرشح بدرجة >= VALUE_AUTOPICK_MIN_SCORE
               (أو المختار تلقائياً أصلاً) يُطبَّق عبر ValueResolver.apply_choices
-              على العناصر المحسومة فقط؛ والبقية تُترك كما هي.
+              على العناصر المحسومة فقط؛ والبقية تُترك.
         لا يرمي استثناءً أبداً: أي خلل يُسجَّل ويُرجَع الـ SQL كما هو.
 
         يرجع (sql, fixes) — fixes: [{"table","column","from","to"}].
@@ -966,11 +1126,12 @@ class AIManager:
         # ── المرحلة ١: خطة الاستعلامات (تُتخطّى لو base_queries مُمرَّرة) ──
         if not queries_plan:
             generated_plan = True
-            builder = self._make_builder(question, schema, relations, ai_rules, dashboard_id)
+            rag = self._rag_context(question, schema, dashboard_id)
+            builder = self._make_builder(question, schema, relations, ai_rules, dashboard_id, rag)
             prompt = builder.build_story_plan(
                 question,
                 knowledge_context=self._knowledge_context(
-                    question, self._kn_schema(builder, schema), "sql", dashboard_id),
+                    question, self._kn_schema(builder, schema), "sql", dashboard_id, rag),
             )
 
             last_error = ""
@@ -1144,6 +1305,8 @@ class AIManager:
                  for q in queries_plan if str(q.get("sql", "")).strip()],
                 ensure_ascii=False,
             )
+            if rag:
+                result["rag"] = rag["trace"]
         return result
 
     # ──────────────────────────────────────────────────────────
@@ -1505,6 +1668,7 @@ class AIManager:
             "ok", "tries", "queries": [...], "answer": "Markdown",
             "answer_length", "rows", "sql", "df",
             "value_fixes" ← (اختياري),
+            "rag" ← (اختياري، عند استخدام RAG في مرحلة الخطة),
             "error"/"error_type" ← عند الفشل
         }
         """
@@ -1521,12 +1685,14 @@ class AIManager:
         history_turns = list(history)[-window:] if (window > 0 and history) else []
 
         relations = self.db.get_relations()
-        builder = self._make_builder(question, schema, relations, ai_rules)
+        rag = self._rag_context(question, schema)
+        builder = self._make_builder(question, schema, relations, ai_rules, None, rag)
 
         # ── المرحلة ١: خطة الاستعلامات ──
         prompt = builder.build_qa_plan(
             question, history=history_turns, summary=summary,
-            knowledge_context=self._knowledge_context(question, self._kn_schema(builder, schema), "sql"),
+            knowledge_context=self._knowledge_context(
+                question, self._kn_schema(builder, schema), "sql", None, rag),
         )
         queries_plan = None
         tries = 0
@@ -1628,7 +1794,14 @@ class AIManager:
                 "queries": executed,
             }
 
+        # 🆕 التقاط مثال RAG: الاستعلام الأول في الخطة هو الذي يجيب السؤال مباشرة (قاعدة
+        # الخطة)، أما الداعمة فلا تصلح مثالاً لهذا السؤال. يُلتقط فقط لو نجح بنتيجة غير فارغة.
+        first = executed[0]
+        if first["ok"]:
+            self._capture_example(question, first["sql"], first["df"], schema)
+
         # ── المرحلة ٣: كتابة الإجابة (بيانات كاملة بلا اقتطاع؛ lite: صفوف أقل + FACTS) ──
+        # ⚠️ لا RAG هنا: سياق المعرفة بوضع "answer" بلا rag، وبناة prompts الإجابة بلا أمثلة
         answer_prompt = builder.build_qa_answer(
             question,
             [{"title": e["title"], "df": e["df"]} for e in successful],
@@ -1691,6 +1864,8 @@ class AIManager:
         }
         if all_value_fixes:
             result["value_fixes"] = all_value_fixes
+        if rag:
+            result["rag"] = rag["trace"]
         return result
 
 
