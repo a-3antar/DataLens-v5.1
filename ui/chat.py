@@ -112,6 +112,7 @@ import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 
+from ui.menu import action_menu, menu_divider
 from ui.common import (
     apply_rtl, apply_theme_css, require_login, require_project, sidebar_header,
     format_local_dt, notify, get_chart_theme, apply_plotly_theme,
@@ -174,7 +175,6 @@ def _reset_session_thread_state() -> None:
     st.session_state.pop(_SUMMARY_KEY, None)
     st.session_state.pop(_PENDING_SUMMARY_KEY, None)
     st.session_state.pop(_SCROLL_TO_ITEM_KEY, None)
-    st.session_state["_chat_options_section"] = ""
 
 
 @trace_calls
@@ -413,31 +413,9 @@ def _render_input_area(db, ai, settings: dict) -> None:
 
 @trace_calls
 def _render_options_popover(db) -> None:
-    """قائمة خيارات موحدة؛ اختيار أي بند يعرض إعداداته داخل النافذة نفسها."""
-    sections = {
-        "type": "نوع المحادثة",
-        "reports": "إرسال إلى التقارير",
-        "history": "المحادثات السابقة",
-        "clear": "مسح المحادثة",
-    }
-    st.session_state.setdefault("_chat_options_section", "")
-
-    with st.popover("⚙️ خيارات", width="stretch"):
-        cols = st.columns(2)
-        for idx, (key, label) in enumerate(sections.items()):
-            with cols[idx % 2]:
-                if st.button(label, key=f"chat_option_{key}", width="stretch"):
-                    st.session_state["_chat_options_section"] = key
-
-        section = st.session_state.get("_chat_options_section", "")
-        if not section:
-            st.caption("اختر أحد الخيارات لعرض إعداداته.")
-            return
-
-        st.divider()
-        st.markdown(f"**{sections[section]}**")
-
-        if section == "type":
+    """قائمة خيارات المحادثة بالشكل الموحّد: كل بند يفتح إعداداته تحته."""
+    with action_menu("chat_options", "⚙️ خيارات"):
+        with st.expander("💬 نوع المحادثة"):
             result_type = st.selectbox(
                 "نوع النتيجة", list(_RESULT_TYPE_LABELS.keys()),
                 format_func=lambda t: _RESULT_TYPE_LABELS.get(t, t),
@@ -454,7 +432,7 @@ def _render_options_popover(db) -> None:
                     format_func=lambda t: QA_ANSWER_LENGTHS[t], key="_chat_answer_length",
                 )
 
-        elif section == "reports":
+        with st.expander("📤 إرسال إلى التقارير"):
             thread = st.session_state.get(_THREAD_KEY, [])
             latest = next((item for item in reversed(thread)
                            if (item.get("result") or {}).get("ok")), None)
@@ -463,7 +441,7 @@ def _render_options_popover(db) -> None:
             else:
                 st.info("لا توجد نتيجة ناجحة في المحادثة لإضافتها إلى تقرير.")
 
-        elif section == "history":
+        with st.expander("🕘 المحادثات السابقة"):
             thread = st.session_state.get(_THREAD_KEY, [])
             seen, entries = set(), []
             for item in reversed(thread):
@@ -485,11 +463,10 @@ def _render_options_popover(db) -> None:
                     q_hash = hashlib.md5(q.encode("utf-8")).hexdigest()[:10]
                     if st.button(label, key=f"ref_q_{q_hash}", width="stretch"):
                         st.session_state[_PREFILL_KEY] = q
-                        st.session_state["_chat_options_section"] = ""
                         st.rerun()
 
-        elif section == "clear":
-            _render_clear_history_button(db)
+        menu_divider()
+        _render_clear_history_button(db)
 
 
 @trace_calls

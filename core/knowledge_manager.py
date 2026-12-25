@@ -1520,6 +1520,7 @@ class KnowledgeManager:
             with _open(self.db) as conn:
                 conn.execute("DELETE FROM project_knowledge")
                 conn.execute("DELETE FROM knowledge_jobs WHERE project_id=? AND state<>'running'", (self.db.project_id,))
+            self.db.touch()
         except Exception as e:
             logger.warning("clear_all failed: %s", e)
 
@@ -1559,6 +1560,7 @@ class KnowledgeManager:
                     content[f] = v
                 content.update({"user_fields": user_fields, "ai_original": original})
                 _upsert(conn, "column", alias, column, LAYER_SEMANTIC, "", content, sig, "user", 1)
+            self.db.touch()
             return {"ok": True}
         except Exception as e:
             logger.error("save_user_edit failed: %s", e)
@@ -1578,12 +1580,13 @@ class KnowledgeManager:
                 if not content.get("from_ai"):
                     conn.execute("DELETE FROM project_knowledge WHERE scope='column' AND table_alias=? "
                                  "AND column_name=? AND layer='semantic'", (alias, column))
-                    return {"ok": True}
-                for f, v in (content.get("ai_original") or {}).items():
-                    content[f] = v
-                content.pop("ai_original", None)
-                content["user_fields"] = []
-                _upsert(conn, "column", alias, column, LAYER_SEMANTIC, "", content, row["data_signature"], "ai", 0)
+                else:
+                    for f, v in (content.get("ai_original") or {}).items():
+                        content[f] = v
+                    content.pop("ai_original", None)
+                    content["user_fields"] = []
+                    _upsert(conn, "column", alias, column, LAYER_SEMANTIC, "", content, row["data_signature"], "ai", 0)
+            self.db.touch()
             return {"ok": True}
         except Exception as e:
             logger.error("restore_ai failed: %s", e)
@@ -1853,6 +1856,8 @@ def _run_job(req: dict) -> None:
     outcome = {"state": "error", "stage": "فشل غير متوقع", "error": ""}
     try:
         outcome = _execute(req)
+        if outcome["state"] in ("done", "partial"):
+            db.touch()
     except Exception as e:
         logger.exception("knowledge job crashed")
         outcome = {"state": "error", "stage": "فشل غير متوقع", "error": str(e)[:500]}

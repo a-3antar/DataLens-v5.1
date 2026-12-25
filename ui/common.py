@@ -119,6 +119,8 @@ from contextlib import contextmanager
 from zoneinfo import ZoneInfo
 
 import streamlit as st
+
+from ui.menu import action_menu
 import pandas as pd
 
 from core.project_manager import ProjectManager
@@ -305,6 +307,7 @@ def apply_theme_css(theme_key_or_settings="ocean_dark"):
 
     css = f"""
     <style>
+        :root {{ --dl-menu-text: {text}; }}
         .stApp {{
             background-color: {bg} !important;
             /* ─────────────────────────────────────────────────
@@ -1131,12 +1134,7 @@ def sidebar_header():
     set_log_username(username)
 
     with st.sidebar:
-        has_popover = hasattr(st, "popover")
-        menu_ctx = (
-            st.popover(f"👋 {username}", width='stretch') if has_popover
-            else st.expander(f"👋 {username}", expanded=False)
-        )
-        with menu_ctx:
+        with action_menu("account", f"👋 {username}"):
             _render_account_quick_menu(AuthManager())
 
         if st.session_state.get("project_id"):

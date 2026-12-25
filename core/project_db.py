@@ -64,6 +64,17 @@ get_settings() كانت تُستدعى من get_clean_data() ومن get_schema()
 لا تغيير في مخطط الجداول ولا في أي بيانات محفوظة: ملفات المشاريع الموجودة
 تعمل كما هي بلا ترحيل. التعطيل الكامل: config.SETTINGS_CACHE_ENABLED = False.
 
+🆕 تاريخ آخر تحديث للمشروع (_last_modified):
+------------------------------------------------
+يُخزَّن (UTC) داخل جدول settings، فلا يتأثر بنسخ الملف أو نقله أو تاريخ
+تعديله على القرص، وينتقل مع التصدير والاستيراد. يُسجَّل تلقائياً من
+_connect: أي عملية عبر ProjectDB غيّرت صفوفاً فعلاً تُحدّثه. الكود الذي
+يكتب عبر sqlite3 مباشرة يستدعي touch() بنفسه. تهيئة الجداول لا تُحدّثه.
+المشاريع القديمة تأخذ أولياً أحدث تاريخ مسجَّل داخلها.
+
+🆕 صورة المشروع (project_image): صف واحد في جدول مستقل (لا في settings
+حتى لا تُثقل كاش الإعدادات). التصغير يتم في core/project_manager.py.
+
 🧹 تنظيف: حُذفت rename_dashboard() — غير مستخدمة في أي مكان (إعادة
 تسمية اللوحة تتم فقط عند الإنشاء حالياً؛ core/dashboard_manager.py
 يحدّث template_id مباشرة عبر sqlite3 وليس عبر هذه الدالة).
@@ -98,6 +109,19 @@ _API_KEY_SETTING_PREFIX = "api_key_"
 # أقدم النسخ تلقائياً بعد كل نسخة جديدة (راجع backup() أدناه).
 MAX_BACKUPS_PER_PROJECT = 20
 
+# 🆕 مفتاح تاريخ آخر تغيير تم من خلال البرنامج (راجع توثيق الوحدة)
+_LAST_MODIFIED_KEY = "_last_modified"
+
+# 🆕 الأعمدة الزمنية المستخدمة لتقدير التاريخ في المشاريع القديمة
+_TIMESTAMP_SOURCES = (
+    ("source_files", "uploaded_at"),
+    ("cleaning_steps", "created_at"),
+    ("chat_history", "created_at"),
+    ("reports", "updated_at"),
+    ("dashboards", "updated_at"),
+    ("dashboard_cells", "last_updated_at"),
+)
+
 
 # ══════════════════════════════════════════════════════════════
 #  أدوات مساعدة داخلية
@@ -109,10 +133,31 @@ def _now() -> str:
     return datetime.utcnow().isoformat()
 
 
+def _write_last_modified(conn: sqlite3.Connection) -> None:
+    """تسجيل الوقت الحالي كتاريخ آخر تحديث (بدون commit)."""
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+        (_LAST_MODIFIED_KEY, json.dumps(_now()))
+    )
+
+
+class _TrackedConnection(sqlite3.Connection):
+    """اتصال يسجّل تاريخ آخر تحديث عند خروج ناجح من with غيّر صفوفاً فعلاً."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is None and self.total_changes > 0:
+            _write_last_modified(self)
+        return super().__exit__(exc_type, exc_value, traceback)
+
+
 @trace_calls
-def _connect(db_path: Path) -> sqlite3.Connection:
-    """فتح اتصال بقاعدة البيانات مع تفعيل الـ foreign keys."""
-    conn = sqlite3.connect(str(db_path))
+def _connect(db_path: Path, track: bool = True) -> sqlite3.Connection:
+    """
+    فتح اتصال بقاعدة البيانات مع تفعيل الـ foreign keys.
+    track=False: لا يُحدَّث تاريخ آخر تحديث (للتهيئة والصيانة).
+    """
+    factory = _TrackedConnection if track else sqlite3.Connection
+    conn = sqlite3.connect(str(db_path), factory=factory)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")   # أداء أفضل
@@ -299,9 +344,18 @@ class ProjectDB:
                 UNIQUE(dashboard_id, position)
             )
             """,
+            # 🆕 صورة المشروع (صف واحد على الأكثر)
+            """
+            CREATE TABLE IF NOT EXISTS project_image (
+                id         INTEGER PRIMARY KEY CHECK (id = 1),
+                data       BLOB NOT NULL,
+                mime       TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
         ]
         try:
-            with _connect(self.db_path) as conn:
+            with _connect(self.db_path, track=False) as conn:
                 for sql in sql_statements:
                     conn.execute(sql)
                 conn.commit()
@@ -326,10 +380,96 @@ class ProjectDB:
                         "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                         (key, json.dumps(value))
                     )
+                self._seed_last_modified(conn)
                 conn.commit()
             logger.info("ProjectDB initialized: %s", self.db_path)
         except sqlite3.Error as e:
             logger.error("ProjectDB init error: %s", e)
+            raise
+
+    @trace_calls
+    def _seed_last_modified(self, conn: sqlite3.Connection) -> None:
+        """للمشاريع القديمة فقط: أحدث تاريخ مسجَّل داخل القاعدة (مرة واحدة)."""
+        exists = conn.execute(
+            "SELECT 1 FROM settings WHERE key = ?", (_LAST_MODIFIED_KEY,)
+        ).fetchone()
+        if exists:
+            return
+        values = [
+            conn.execute(f"SELECT MAX({column}) FROM {table}").fetchone()[0]
+            for table, column in _TIMESTAMP_SOURCES
+        ]
+        latest = max((v for v in values if v), default=None)
+        if latest:
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (_LAST_MODIFIED_KEY, json.dumps(latest))
+            )
+
+    # ──────────────────────────────────────────────────────────
+    #  🆕 تاريخ آخر تحديث
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def touch(self) -> None:
+        """
+        تسجيل تغيير تم من خلال البرنامج — للكود الذي يكتب في project.db
+        عبر sqlite3 مباشرة. فشلها لا يُفشل العملية الأصلية.
+        """
+        try:
+            with _connect(self.db_path, track=False) as conn:
+                _write_last_modified(conn)
+            with _SETTINGS_CACHE_LOCK:
+                _SETTINGS_CACHE.pop(str(self.db_path), None)
+        except sqlite3.Error as e:
+            logger.warning("touch error: %s", e)
+
+    @trace_calls
+    def get_last_modified(self) -> Optional[str]:
+        """تاريخ آخر تحديث (ISO بتوقيت UTC) أو None."""
+        return self.get_settings().get(_LAST_MODIFIED_KEY)
+
+    # ──────────────────────────────────────────────────────────
+    #  🆕 صورة المشروع
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def set_image(self, data: bytes, mime: str) -> None:
+        """حفظ أو استبدال صورة المشروع."""
+        try:
+            with _connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO project_image (id, data, mime, updated_at) "
+                    "VALUES (1, ?, ?, ?)",
+                    (data, mime, _now())
+                )
+                conn.commit()
+            logger.info("Project image saved: %s (%d bytes)", self.project_id, len(data))
+        except sqlite3.Error as e:
+            logger.error("set_image error: %s", e)
+            raise
+
+    @trace_calls
+    def get_image(self) -> Optional[bytes]:
+        """بيانات صورة المشروع أو None."""
+        try:
+            with _connect(self.db_path) as conn:
+                row = conn.execute("SELECT data FROM project_image WHERE id = 1").fetchone()
+            return bytes(row["data"]) if row else None
+        except sqlite3.Error as e:
+            logger.error("get_image error: %s", e)
+            return None
+
+    @trace_calls
+    def remove_image(self) -> None:
+        """حذف صورة المشروع."""
+        try:
+            with _connect(self.db_path) as conn:
+                conn.execute("DELETE FROM project_image WHERE id = 1")
+                conn.commit()
+            logger.info("Project image removed: %s", self.project_id)
+        except sqlite3.Error as e:
+            logger.error("remove_image error: %s", e)
             raise
 
     # ──────────────────────────────────────────────────────────
@@ -384,8 +524,17 @@ class ProjectDB:
         فقط النسخة المخزَّنة على القرص هي المُشفَّرة.
         """
         try:
-            with _connect(self.db_path) as conn:
+            # إعادة حفظ نفس القيم لا تُعدّ تغييراً في المشروع
+            current = self.get_settings()
+            changed = any(
+                key not in current or current[key] != value
+                for key, value in updates.items()
+                if key != _LAST_MODIFIED_KEY
+            )
+            with _connect(self.db_path, track=False) as conn:
                 for key, value in updates.items():
+                    if key == _LAST_MODIFIED_KEY:
+                        continue   # يُدار داخلياً فقط
                     stored_value = value
                     if key.startswith(_API_KEY_SETTING_PREFIX) and isinstance(value, str):
                         stored_value = encrypt_value(value)
@@ -393,6 +542,8 @@ class ProjectDB:
                         "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
                         (key, json.dumps(stored_value))
                     )
+                if changed:
+                    _write_last_modified(conn)
                 conn.commit()
             # إبطال فوري (البصمة ستتغير أيضاً، لكن لا ننتظر دقة وقت الملف)
             with _SETTINGS_CACHE_LOCK:

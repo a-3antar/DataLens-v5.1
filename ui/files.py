@@ -73,6 +73,7 @@ from ui.common import (
     apply_rtl, apply_theme_css, require_login, require_project, sidebar_header,
     notify, format_local_dt,
 )
+from ui.menu import action_menu, menu_action_area, menu_divider
 from core.file_manager import FileManager, _ignore_invalid_excel_print_area_warning
 from core.data_manager import DataManager
 from core.dashboard_views import DashboardViews
@@ -389,14 +390,11 @@ def _render_file_card(db, dm: DataManager, f: dict, settings: dict) -> None:
                 st.caption(f"⚠️ مرتبط بـ {related_count} علاقة — سيتم حذفها تلقائياً عند حذف هذا الجدول")
 
         with c2:
-            has_popover = hasattr(st, "popover")
-            menu_ctx = (
-                st.popover("⁝", width='stretch') if has_popover
-                else st.expander("⁝ خيارات", expanded=False)
-            )
-            with menu_ctx:
-                _render_refresh_widget(dm, f)
-                st.divider()
+            with action_menu(f"file_{f['id']}"):
+                with st.expander("🔄 تحديث من الملف الأصلي"):
+                    with menu_action_area(f"refresh_{f['id']}"):
+                        _render_refresh_widget(dm, f)
+                menu_divider()
                 _render_delete_widget(db, f)
 
 
@@ -431,7 +429,7 @@ def _render_delete_widget(db, f: dict):
             st.session_state.pop(confirm_key, None)
             st.rerun()
     else:
-        if st.button("🗑️ حذف الجدول", key=f"del_file_{f['id']}", width='stretch'):
+        if st.button("🗑️ حذف الجدول", key=f"danger_del_file_{f['id']}", width='stretch'):
             st.session_state[confirm_key] = True
             st.rerun()
 
@@ -446,7 +444,7 @@ def _render_refresh_widget(dm: DataManager, f: dict):
     🆕 لو للجدول خطوات تنظيف مسجَّلة يظهر اختيار: إعادة تطبيقها (الافتراضي)،
     أو عدم التطبيق هذه المرة فقط، أو عدم التطبيق ومسح السجل.
     """
-    st.caption(f"🔄 تحديث من الملف الأصلي: **{f['original_name']}**")
+    st.caption(f"الملف الأصلي: **{f['original_name']}**")
     refreshed = st.file_uploader(
         "اختر الملف", type=["xlsx", "xls", "csv"],
         key=f"refresh_uploader_{f['id']}", label_visibility="collapsed",

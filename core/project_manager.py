@@ -14,11 +14,20 @@ update_dashboard_template عبر sqlite3 مباشرة دون تعديل project_
 - export(compress=True): تصدير نسخة مكتنزة عبر VACUUM INTO (بدون
   المساحة الفارغة) ثم ضغطها gzip — يصغّر ملف التصدير كثيراً.
 - import_project(): يقبل .db أو .db.gz (الناتج عن التصدير المضغوط).
+
+🆕 صورة المشروع والترتيب:
+------------------------------
+- set_image()/remove_image(): الصورة تُصغَّر إلى 600px كحد أقصى وتُحفظ
+  JPEG داخل project.db.
+- list_projects(): مرتبة أبجدياً بالاسم (أ/إ/آ = ا، بلا تمييز لحالة
+  الأحرف الإنجليزية).
 """
 
 
 from core.logger_config import trace_calls
 
+import io
+import re
 import gzip
 import uuid
 import shutil
@@ -28,10 +37,20 @@ import tempfile
 from pathlib import Path
 from typing  import Optional
 
+from PIL import Image, ImageOps
+
 from config      import PROJECTS_DIR
 from core.project_db import ProjectDB
 
 logger = logging.getLogger(__name__)
+
+_IMAGE_MAX_SIZE = (600, 600)
+
+
+def _name_sort_key(name: str) -> str:
+    """مفتاح ترتيب أبجدي: يتجاهل التشكيل والتطويل ويوحّد أشكال الألف."""
+    text = re.sub(r"[\u064B-\u0652\u0640]", "", str(name).strip().casefold())
+    return re.sub("[أإآ]", "ا", text)
 
 
 class ProjectManager:
@@ -105,10 +124,13 @@ class ProjectManager:
                     "files_count" : info["files"],
                     "reports_count": info["reports"],
                     "size_mb"     : info["size_mb"],
+                    "image"        : db.get_image(),
+                    "last_modified": db.get_last_modified(),
+                    "timezone"     : settings.get("timezone"),
                 })
             except Exception as e:
                 logger.warning("Skipping corrupt project '%s': %s", project_id, e)
-        return projects
+        return sorted(projects, key=lambda p: _name_sort_key(p["name"]))
 
     # ──────────────────────────────────────────────────────────
     #  فتح مشروع
@@ -141,6 +163,44 @@ class ProjectManager:
         try:
             db.save_settings({"project_name": new_name})
             logger.info("Project renamed: %s → '%s'", project_id, new_name)
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # ──────────────────────────────────────────────────────────
+    #  🆕 صورة المشروع
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def set_image(self, project_id: str, data: bytes) -> dict:
+        """تصغير الصورة وحفظها. يرجع {"ok": True} أو {"ok": False, "error": ...}."""
+        db = self.open(project_id)
+        if not db:
+            return {"ok": False, "error": "المشروع غير موجود"}
+        try:
+            with Image.open(io.BytesIO(data)) as source:
+                # exif_transpose: صور الموبايل تظهر بالاتجاه الصحيح
+                img = ImageOps.exif_transpose(source).convert("RGBA")
+            img.thumbnail(_IMAGE_MAX_SIZE)
+            # خلفية بيضاء بدل الشفافية (JPEG لا يدعمها)
+            canvas = Image.new("RGB", img.size, "white")
+            canvas.paste(img, mask=img.getchannel("A"))
+            out = io.BytesIO()
+            canvas.save(out, format="JPEG", quality=85, optimize=True)
+            db.set_image(out.getvalue(), "image/jpeg")
+            return {"ok": True}
+        except Exception as e:
+            logger.error("set_image error: %s", e)
+            return {"ok": False, "error": f"تعذّر حفظ الصورة: {e}"}
+
+    @trace_calls
+    def remove_image(self, project_id: str) -> dict:
+        """حذف صورة المشروع."""
+        db = self.open(project_id)
+        if not db:
+            return {"ok": False, "error": "المشروع غير موجود"}
+        try:
+            db.remove_image()
             return {"ok": True}
         except Exception as e:
             return {"ok": False, "error": str(e)}

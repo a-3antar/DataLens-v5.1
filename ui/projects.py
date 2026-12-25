@@ -40,13 +40,21 @@ st.session_state["_jump_to_page"] (تُقرأ من main.py عبر _JUMP_TARGETS)
 - "⬇️ تصدير مضغوط": نسخة .db.gz مكتنزة (VACUUM INTO + gzip) أصغر
   بكثير من التصدير العادي.
 - الاستيراد يقبل .db أو .db.gz (الناتج عن التصدير المضغوط).
+
+🆕 صورة المشروع وتاريخ آخر تحديث:
+------------------------------------------------------------------
+- كل بطاقة تعرض صورة المشروع (أو أيقونة بديلة)، وتُدار من قائمة "⁝".
+- التاريخ هو آخر تغيير تم من خلال البرنامج (مخزَّن داخل project.db)،
+  لا تاريخ تعديل الملف على القرص، ويُعرض بالمنطقة الزمنية للمشروع.
+- البطاقات مرتبة أبجدياً (الترتيب في ProjectManager.list_projects).
 """
 
 
 from core.logger_config import trace_calls
 
 from ai import prompt_builder
-from datetime import datetime
+import base64
+import html
 from pathlib import Path
 import tempfile
 
@@ -54,39 +62,47 @@ import streamlit as st
 
 from ui.common import (
     apply_rtl, apply_theme_css, require_login, sidebar_header, get_project_manager,
-    temp_export_dir, offer_download, notify,
+    temp_export_dir, offer_download, notify, format_local_dt,
 )
+from ui.menu import action_menu, menu_divider
 from core.project_db import ProjectDB
 from core.auth import AuthManager
-from config import PROJECTS_DIR
 
 _CARDS_PER_ROW = 3
+_IMAGE_HEIGHT_PX = 150
 
 
 @trace_calls
-def _project_last_modified(user_id: str, project_id: str) -> str | None:
-    """
-    🆕 بطاقة المشروع لا تملك عمود "آخر تحديث" في أي جدول (على عكس
-    source_files.uploaded_at للملفات) — فبدل إضافة عمود جديد وتحديثه
-    يدوياً من كل نقطة تعدّل project.db، نقرأ "تاريخ التعديل" من نظام
-    الملفات مباشرة لملف project.db نفسه (نفس ما يظهر في خصائص الملف
-    في ويندوز: Date modified) — يتحدّث تلقائياً مع أي كتابة فعلية على
-    القاعدة (إضافة ملف، تعديل بيانات، إلخ) دون أي كود إضافي لتتبعه.
-
-    ملاحظة: هذا وقت محلي لخادم التطبيق (os.path.getmtime + fromtimestamp
-    بلا منطقة زمنية) — يطابق "Date modified" كما يظهر في مستكشف
-    الملفات على نفس الجهاز.
-    """
-    db_path = PROJECTS_DIR / user_id / project_id / "project.db"
-    try:
-        mtime = db_path.stat().st_mtime
-    except OSError:
+def _format_last_modified(p: dict) -> str | None:
+    """نص "آخر تحديث" بالمنطقة الزمنية للمشروع، أو None لو لا يوجد تاريخ."""
+    raw = p.get("last_modified")
+    if not raw:
         return None
+    settings = {"timezone": p["timezone"]} if p.get("timezone") else {}
+    parts = format_local_dt(raw, settings, fmt="%d/%m/%Y|%I:%M|%p").split("|")
+    if len(parts) != 3:
+        return None
+    date_part, time_part, ampm = parts
+    period = "ص" if ampm.upper() == "AM" else "م"
+    return f"آخر تحديث ({date_part}) {time_part} {period}"
 
-    dt = datetime.fromtimestamp(mtime)
-    hour12 = dt.hour % 12 or 12
-    period = "ص" if dt.hour < 12 else "م"
-    return f"آخر تحديث ({dt.day:02d}/{dt.month:02d}/{dt.year}) {hour12:02d}:{dt.minute:02d} {period}"
+
+@trace_calls
+def _render_project_image(image: bytes | None) -> None:
+    """صورة بارتفاع ثابت حتى تتساوى البطاقات، أو أيقونة بديلة."""
+    if image:
+        encoded = base64.b64encode(image).decode("ascii")
+        inner = (
+            f"<img src='data:image/jpeg;base64,{encoded}' "
+            "style='max-width:100%;max-height:100%;object-fit:contain;border-radius:8px'>"
+        )
+    else:
+        inner = "<span style='font-size:64px;opacity:.5'>📁</span>"
+    st.markdown(
+        f"<div style='height:{_IMAGE_HEIGHT_PX}px;display:flex;"
+        f"align-items:center;justify-content:center'>{inner}</div>",
+        unsafe_allow_html=True,
+    )
 
 
 @trace_calls
@@ -200,13 +216,11 @@ def _render_import_form(pm):
 def _render_project_card(pm, p: dict):
     """بطاقة مشروع واحدة: اسم + إحصائيات + فتح (رئيسي) + قائمة ⁝ للإجراءات الأخرى."""
     with st.container(border=True):
-        last_updated = _project_last_modified(st.session_state.user_id, p["project_id"])
-
-        st.markdown(
-            f"**{p['name']}**"
-            f"<span style='color:gray'>{last_updated}</span>",
-            unsafe_allow_html=True,
-            )
+        _render_project_image(p.get("image"))
+        st.markdown(f"**{html.escape(p['name'])}**", unsafe_allow_html=True)
+        last_updated = _format_last_modified(p)
+        if last_updated:
+            st.caption(last_updated)
         st.caption(
             f"📄 {p['files_count']} ملفات · "
             f"📝 {p['reports_count']} تقارير · "
@@ -224,37 +238,62 @@ def _render_project_card(pm, p: dict):
                 st.rerun()
 
         with c_menu:
-            with st.popover("⁝", width="stretch"):
+            with action_menu(f"project_{p['project_id']}"):
                 _render_project_actions_menu(pm, p)
 
 
 @trace_calls
 def _render_project_actions_menu(pm, p: dict):
     """
-    محتوى قائمة "⁝": إعادة تسمية / ضغط / تصدير (عادي ومضغوط) / حذف —
+    محتوى قائمة "⁝": إعادة تسمية / صورة / ضغط / تصدير (عادي ومضغوط) / حذف —
     مجمّعة بدل أزرار متجاورة.
     """
     pid = p["project_id"]
 
-    st.divider()
+    with st.expander("✏️ إعادة التسمية"):
+        with st.form(f"rename_form_{pid}", border=False):
+            new_name = st.text_input(
+                "اسم جديد", key=f"rename_input_{pid}",
+                label_visibility="collapsed", placeholder="اسم جديد للمشروع",
+            )
+            rename_submitted = st.form_submit_button("✏️ حفظ الاسم الجديد", width="stretch")
+        if rename_submitted:
+            if not new_name.strip():
+                st.error("الرجاء إدخال اسم جديد")
+            else:
+                r = pm.rename(pid, new_name)
+                if r["ok"]:
+                    notify("تم تحديث اسم المشروع", kind="success")
+                    st.rerun()
+                else:
+                    st.error(r["error"])
 
-    st.markdown("**إعادة تسمية**")
-    with st.form(f"rename_form_{pid}"):
-        new_name = st.text_input(
-            "اسم جديد", key=f"rename_input_{pid}",
-            label_visibility="collapsed", placeholder="اسم جديد للمشروع",
-        )
-        rename_submitted = st.form_submit_button("✏️ حفظ الاسم الجديد", width="stretch")
-    if rename_submitted:
-        if not new_name.strip():
-            st.error("الرجاء إدخال اسم جديد")
-        else:
-            r = pm.rename(pid, new_name)
+    with st.expander("🖼️ صورة المشروع"):
+        with st.form(f"image_form_{pid}", clear_on_submit=True, border=False):
+            picture = st.file_uploader(
+                "صورة المشروع", type=["png", "jpg", "jpeg", "webp"],
+                key=f"image_input_{pid}", label_visibility="collapsed",
+            )
+            image_submitted = st.form_submit_button("🖼️ حفظ الصورة", width="stretch")
+        if image_submitted:
+            if not picture:
+                st.error("الرجاء اختيار صورة أولاً")
+            else:
+                r = pm.set_image(pid, picture.getvalue())
+                if r["ok"]:
+                    notify("تم تحديث صورة المشروع", kind="success")
+                    st.rerun()
+                else:
+                    st.error(r["error"])
+        if p.get("image") and st.button("❌ إزالة الصورة", key=f"remove_image_{pid}", width="stretch"):
+            r = pm.remove_image(pid)
             if r["ok"]:
-                notify("تم تحديث اسم المشروع", kind="success")
+                notify("تمت إزالة صورة المشروع", kind="success")
                 st.rerun()
             else:
                 st.error(r["error"])
+
+    menu_divider()
 
     # 🆕 ضغط المشروع (VACUUM) — يعيد المساحة الفارغة داخل project.db.
     # عملية آمنة لا تغيّر أي بيانات، فلا تحتاج تأكيداً ثنائياً.
@@ -295,6 +334,8 @@ def _render_project_actions_menu(pm, p: dict):
                 )
             else:
                 st.error(r["error"])
+
+    menu_divider()
 
     confirm_key = f"confirm_delete_{pid}"
     if st.session_state.get(confirm_key):

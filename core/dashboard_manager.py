@@ -238,6 +238,7 @@ class DashboardManager:
                 (*values, dashboard_id),
             )
             conn.commit()
+        self.db.touch()   # كتابة مباشرة لا تمر عبر ProjectDB
 
     @trace_calls
     def rename_dashboard(self, dashboard_id: str, new_title: str) -> dict:

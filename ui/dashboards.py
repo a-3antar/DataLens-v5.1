@@ -55,6 +55,7 @@ from ui.common import (
     apply_rtl, apply_theme_css, require_login, require_project, sidebar_header,
     format_local_dt, notify,
 )
+from ui.menu import action_menu, menu_action_area, menu_divider
 from core.dashboard_templates import DASHBOARD_TEMPLATES, get_template
 from core.dashboard_manager import DashboardManager
 from core.dashboard_cells import create_cell
@@ -209,8 +210,7 @@ def _render_rename_dashboard_form(db, d: dict) -> None:
     AI هنا، فيُمرَّر None). لا يُغيّر الخلايا ولا الفلاتر ولا وقت
     "آخر تحديث" — راجع توثيق تلك الدالة.
     """
-    st.markdown("**✏️ إعادة تسمية**")
-    with st.form(f"rename_dash_form_{d['id']}"):
+    with st.form(f"rename_dash_form_{d['id']}", border=False):
         new_title = st.text_input(
             "اسم جديد", value=d["title"], key=f"rename_dash_input_{d['id']}",
             label_visibility="collapsed", placeholder="اسم جديد للوحة",
@@ -240,8 +240,6 @@ def _render_dashboard_card(db, d: dict, settings: dict) -> None:
     فتح اللوحة.
     """
     tmpl = get_template(d["template_id"])
-    has_popover = hasattr(st, "popover")
-
     with st.container(border=True):
         head_col, menu_col = st.columns([6, 1])
         with head_col:
@@ -249,13 +247,10 @@ def _render_dashboard_card(db, d: dict, settings: dict) -> None:
             updated_label = format_local_dt(d.get("updated_at"), settings) or "لم يُحدَّث بعد"
             st.caption(f"القالب: {tmpl['name']} | آخر تحديث: {updated_label}")
         with menu_col:
-            menu_ctx = (
-                st.popover("⁝", width="stretch") if has_popover
-                else st.expander("⁝", expanded=False)
-            )
-            with menu_ctx:
-                _render_rename_dashboard_form(db, d)
-                st.divider()
+            with action_menu(f"dash_{d['id']}"):
+                with st.expander("✏️ إعادة التسمية"):
+                    _render_rename_dashboard_form(db, d)
+                menu_divider()
 
                 if st.button("📑 تكرار", key=f"dup_dash_{d['id']}", width="stretch"):
                     new_id = str(uuid.uuid4())
@@ -375,14 +370,8 @@ def _render_dashboard_actions_menu(db, dashboard_id: str, dashboard: dict, templ
     المُستدعي بعد رسم الصف العلوي كاملاً، حتى يظهر مؤشر التقدّم أسفله
     وليس داخل القائمة المنبثقة (التي تُغلق عند أول rerun).
     """
-    has_popover = hasattr(st, "popover")
-    menu_ctx = (
-        st.popover("⚙️ إجراءات اللوحة", width="stretch") if has_popover
-        else st.expander("⚙️ إجراءات اللوحة", expanded=False)
-    )
-
     refresh_clicked = force_clicked = False
-    with menu_ctx:
+    with action_menu(f"dashboard_{dashboard_id}", "⚙️ إجراءات اللوحة"):
         refresh_clicked = st.button(
             "🔄 تحديث البيانات", key=f"refresh_dash_{dashboard_id}",
             type="primary", width="stretch",
@@ -394,10 +383,12 @@ def _render_dashboard_actions_menu(db, dashboard_id: str, dashboard: dict, templ
                  "من جديد — استخدمه لو كانت النتائج خاطئة أو تغيّرت بنية البيانات. "
                  "أبطأ من التحديث العادي ويستهلك استدعاءات AI.",
         )
-        st.divider()
-        _render_send_all_to_report_fields(db, dashboard_id, dashboard, template)
-        st.divider()
-        _render_rename_dashboard_form(db, dashboard)
+        menu_divider()
+        with st.expander("📤 إرسال إلى تقرير"):
+            with menu_action_area(f"send_{dashboard_id}"):
+                _render_send_all_to_report_fields(db, dashboard_id, dashboard, template)
+        with st.expander("✏️ إعادة التسمية"):
+            _render_rename_dashboard_form(db, dashboard)
 
     return refresh_clicked, force_clicked
 
@@ -568,7 +559,6 @@ def _render_send_all_to_report_fields(db, dashboard_id: str, dashboard: dict, te
     """
     from exporters.report_manager import ReportManager
 
-    st.markdown("**📤 إرسال إلى تقرير**")
     reports = db.get_reports()
     if not reports:
         st.caption("أنشئ تقريراً أولاً من صفحة التقارير")

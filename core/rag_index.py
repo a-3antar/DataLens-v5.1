@@ -59,6 +59,22 @@ RAG_EMBED_MODEL بصيغة "<backend>:<name>": "st:" = sentence-transformers ع�
 retrieve تُرجع list[RagHit] (NamedTuple) بدل tuple ثلاثي لأن المستهلك يحتاج
 table/column/ambiguous؛ أول ثلاثة حقول بترتيب (ref, text, score).
 
+🆕 تحسينات الاسترجاع بعد أول قياس (probe/eval على brass)
+---------------------------------------------------------
+درجات e5-small مضغوطة جداً (الأعمدة الصحيحة وسيطها 0.845 مقابل 0.821 لغير الصحيحة)، وكلمة
+مثل «الإنتاج» في سؤال «الإنتاج الجيد» كانت تشدّ كل عمود فيه «انتاج» فيضيع العمود المقصود
+(السليم). لذلك:
+  • استعلامات العبارات (للأعمدة): بجانب السؤال كاملاً تُضمَّن عبارات قصيرة منه (كلمة أو كلمتان
+    غير وقفيتين، حتى RAG_PHRASE_MAX) ويؤخذ لكل عمود أعلى تشابه مع أي منها. فتقارَن «الإنتاج
+    الجيد» وحدها بوصف السليم، و«الفاقد» وحدها بوصف الهالك. تُعطَّل بـ RAG_PHRASE_QUERIES=False.
+  • عتبتان: RAG_MIN_SCORE للأعمدة، وRAG_EXAMPLE_MIN_SCORE للأمثلة (الافتراضي 0.90): تشابه
+    سؤال بسؤال مرتفع بطبيعته (0.78-0.89 حتى لأسئلة غير متصلة)، فعتبة الأعمدة وحدها تُدخل
+    أمثلة عامة طويلة من السجل كضوضاء. تمرير min_score صراحةً (المعايرة/probe) يطبَّق على النوعين.
+  • نص وصف العمود: الوصف والمرادفات أولاً ثم الاسم مرة واحدة، بلا كلمة الدور (measure/category
+    تتكرر في كل عمود فتقرّب الأعمدة بعضها من بعض). تغيّر النص يعني أن sync_columns تعيد تضمين
+    الأعمدة تلقائياً عند أول index بعد التحديث.
+  الثوابت الجديدة تُقرأ بـ getattr مع افتراضات، فيعمل الملف قبل إضافتها إلى config.py.
+
 الأمثلة (kind=example)
 -----------------------
 مصدرها الالتقاط الحي عند نجاح استعلام (add_example من ai_manager، يُشترط فيه أن
@@ -108,7 +124,7 @@ from core.value_resolver import (
     normalize_text, _tokenize, _collect_tables, _extract_predicates,
     _like_regex, _looks_numeric, _looks_date, _CLAUSE_WORDS, _FILTER_CLAUSES,
 )
-from ai.lite_context import _question_tokens
+from ai.lite_context import _question_tokens, _question_words, _ngrams
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +146,13 @@ _LEX_MIN_SCORE = 1.0             # أدنى BM25 ليُعدّ التطابق ا�
 _LEX_PARTIAL_WEIGHT = 0.6        # وزن تطابق الاحتواء (≥4 أحرف) مقابل التطابق التام
 _FILTER_KINDS = ("column", "example")
 _CORRUPT_MARKERS = ("malformed", "not a database", "encrypted")
+_PHRASE_MAX_WORDS = 2            # أطول عبارة تُضمَّن مستقلة (كلمتان)
+_PHRASE_MIN_CHARS = 3            # أقصر عبارة (بعد التطبيع) تُعتدّ
+
+
+def _cfg(name: str, default):
+    """ثابت config اختياري بقيمة افتراضية (الثوابت الجديدة قد لا تكون في config.py بعد)."""
+    return getattr(config, name, default)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -229,7 +252,9 @@ class SentenceTransformerEmbedder(Embedder):
             try:
                 from sentence_transformers import SentenceTransformer
                 model = SentenceTransformer(self._model_name, device="cpu")
-                self.dim = int(model.get_sentence_embedding_dimension())
+                get_dim = getattr(model, "get_embedding_dimension", None) \
+                    or model.get_sentence_embedding_dimension     # الاسم القديم في الإصدارات السابقة
+                self.dim = int(get_dim())
                 self._model = model
                 logger.info("RAG embedder loaded: %s (dim=%d)", self.name, self.dim)
             except Exception as e:   # ImportError أو فشل تنزيل/قراءة النموذج
@@ -542,21 +567,23 @@ def build_column_text(
     purpose: str = "",
 ) -> str:
     """
-    نص وصف عمود للتضمين: الاسم (مع فك الشرطة السفلية ليُقطَّع كلمات) + المعنى
-    والمرادفات (عربي/إنجليزي) + الدور والوحدة + غرض الجدول. لا أرقام ولا إحصاءات ولا قيم.
-    المرادفات هي ما يربط «إيراد» بـ net_amount، فكلما كانت الطبقة الدلالية للمعرفة مولَّدة
-    كان الاسترجاع أقوى؛ وعند غيابها يبقى الاسم والدور فقط.
+    نص وصف عمود للتضمين: المعنى والمرادفات (عربي/إنجليزي) أولاً ثم الاسم (مع فك الشرطة السفلية
+    ليُقطَّع كلمات) مرة واحدة، ثم الوحدة وغرض الجدول إن وُجدا. لا أرقام ولا إحصاءات ولا قيم.
+    المرادفات هي ما يربط «إيراد» بـ net_amount، فكلما كانت الطبقة الدلالية للمعرفة مولَّدة كان
+    الاسترجاع أقوى؛ وعند غيابها يبقى الاسم وحده.
+    role يُقبل للتوافق مع المستدعين لكنه لا يدخل النص: كلمات مثل measure/category تتكرر في عشرات
+    الأعمدة فتقرّبها من بعضها وتضغط الدرجات (لوحظ في أول probe).
     """
     column = str(column)
-    parts = [f"{column.replace('_', ' ')} ({column})"]
+    parts = []
     if description:
         parts.append(str(description).strip())
-    syn = [str(s).strip() for s in (synonyms or []) if str(s).strip()]
+    syn = [str(x).strip() for x in (synonyms or []) if str(x).strip()]
     if syn:
         parts.append("مرادفات: " + "، ".join(syn[:8]))
-    meta = " ".join(x for x in (str(role or "").strip(), str(unit or "").strip()) if x)
-    if meta:
-        parts.append(meta)
+    parts.append(column.replace("_", " "))
+    if unit:
+        parts.append(str(unit).strip())
     if purpose:
         parts.append(str(purpose).strip())
     return " | ".join(parts)
@@ -1035,13 +1062,38 @@ def _expand_term(qt: str, postings: dict) -> list:
     return out
 
 
-def _rank(mat: _Matrix, qvec: np.ndarray, q_tokens: set, min_score: float) -> tuple:
+def _query_phrases(clean: str, limit: int) -> list:
     """
-    ترتيب مرشحي نوع واحد بدمج RRF. يرجع (فهارس مرتبة, sims). المؤهَّل: cosine ≥ min_score
-    أو BM25 ≥ _LEX_MIN_SCORE؛ ثم تُسقط القاعدة النسبية الدلالي الأدنى بأكثر من RAG_REL_MARGIN
+    عبارات قصيرة من السؤال المنظَّف (كلمة أو كلمتان غير وقفيتين) لتضمينها مستقلة: الأطول أولاً
+    ثم الأكثر حروفاً، بلا تكرار (بعد التطبيع) وبلا عبارة تساوي السؤال كله، وحتى limit عبارة.
+    """
+    if limit <= 0:
+        return []
+    grams = [g for g in _ngrams(_question_words(clean)) if g[0] <= _PHRASE_MAX_WORDS]
+    grams.sort(key=lambda g: (-g[0], -sum(len(t) for t in g[4]), g[1]))
+    out, seen = [], set()
+    for g in grams:
+        phrase = g[3].strip()
+        key = normalize_text(phrase)
+        if len(key) < _PHRASE_MIN_CHARS or key in seen or phrase == clean:
+            continue
+        seen.add(key)
+        out.append(phrase)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _rank(mat: _Matrix, sims: np.ndarray, q_tokens: set, min_score: float,
+          lexical_gate: bool = True) -> tuple:
+    """
+    ترتيب مرشحي نوع واحد بدمج RRF. sims: درجات cosine لكل عنصر (لأعمدة: أعلى تشابه مع السؤال
+    كاملاً أو أي عبارة منه). يرجع (فهارس مرتبة, sims). المؤهَّل: cosine ≥ min_score أو
+    BM25 ≥ _LEX_MIN_SCORE؛ ثم تُسقط القاعدة النسبية الدلالي الأدنى بأكثر من RAG_REL_MARGIN
     من أعلى درجة دلالية (المطابقة اللفظية لا تُسقط).
+    lexical_gate=False (الأمثلة): التطابق اللفظي يشارك في الترتيب فقط ولا يُؤهِّل وحده — كلمات
+    شائعة مثل «السليم» و«المخطط» تتكرر في أسئلة سابقة كثيرة فتُدخل أمثلة بعيدة المعنى كضوضاء.
     """
-    sims = mat.M @ qvec
     bm = _bm25(q_tokens, mat)
     k = int(config.RAG_RRF_K)
     rrf: dict = {}
@@ -1050,11 +1102,11 @@ def _rank(mat: _Matrix, qvec: np.ndarray, q_tokens: set, min_score: float) -> tu
     for r, i in enumerate([i for i in np.argsort(-bm)[:_RRF_DEPTH] if bm[i] >= _LEX_MIN_SCORE]):
         rrf[int(i)] = rrf.get(int(i), 0.0) + 1.0 / (k + r + 1)
 
-    eligible = [i for i in rrf if sims[i] >= min_score or bm[i] >= _LEX_MIN_SCORE]
+    eligible = [i for i in rrf if sims[i] >= min_score or (lexical_gate and bm[i] >= _LEX_MIN_SCORE)]
     sem_scores = [float(sims[i]) for i in eligible if sims[i] >= min_score]
     if sem_scores:
         floor = max(sem_scores) - float(config.RAG_REL_MARGIN)
-        eligible = [i for i in eligible if sims[i] >= floor or bm[i] >= _LEX_MIN_SCORE]
+        eligible = [i for i in eligible if sims[i] >= floor or (lexical_gate and bm[i] >= _LEX_MIN_SCORE)]
     eligible.sort(key=lambda i: (-rrf[i], -float(sims[i])))
     return eligible, sims
 
@@ -1101,9 +1153,11 @@ def retrieve(
             logger.debug("rag.retrieve skipped: embedder warming up")
             return []
 
-        qvec = _embed_queries(emb, [clean])[0]
+        # السؤال كاملاً أولاً ثم عباراته القصيرة (للأعمدة فقط): تشابه العمود = أعلى تشابه مع أيٍّ منها
+        phrases = _query_phrases(clean, int(_cfg("RAG_PHRASE_MAX", 8))) \
+            if ("column" in kinds and bool(_cfg("RAG_PHRASE_QUERIES", True))) else []
+        qmat = _embed_queries(emb, [clean] + phrases)
         q_tokens = _question_tokens(clean)
-        threshold = float(config.RAG_MIN_SCORE if min_score is None else min_score)
         budget = float(config.RAG_QUERY_BUDGET_SECONDS)
         hits: list = []
 
@@ -1120,7 +1174,16 @@ def retrieve(
             mat = _load_matrix(db_path, kind, scope, emb)
             if mat is None:
                 continue
-            order, sims = _rank(mat, qvec, q_tokens, threshold)
+            # عتبة لكل نوع: min_score الصريح (معايرة/probe) يطبَّق على النوعين، وإلا RAG_MIN_SCORE
+            # للأعمدة وRAG_EXAMPLE_MIN_SCORE للأمثلة (تشابه سؤال بسؤال مرتفع بطبيعته)
+            if min_score is not None:
+                threshold = float(min_score)
+            elif kind == "example":
+                threshold = float(_cfg("RAG_EXAMPLE_MIN_SCORE", 0.90))
+            else:
+                threshold = float(config.RAG_MIN_SCORE)
+            raw = (mat.M @ qmat.T).max(axis=1) if kind == "column" else mat.M @ qmat[0]
+            order, sims = _rank(mat, raw, q_tokens, threshold, lexical_gate=(kind == "column"))
 
             kind_hits, seen_sql, memo = [], set(), {}
             for i in order:
@@ -1151,7 +1214,7 @@ def retrieve(
             hits.extend(_flag_ambiguous(kind_hits))
 
         logger.debug(
-            "rag.retrieve q=%r hits=%s (%.0fms)", clean,
+            "rag.retrieve q=%r phrases=%s hits=%s (%.0fms)", clean, phrases,
             [(h.kind, f"{h.table}.{h.column}" if h.kind == "column" else h.ref[:8],
               round(h.score, 3), h.ambiguous) for h in hits],
             1000 * (time.monotonic() - t0))
@@ -1309,6 +1372,36 @@ def _selftest() -> int:
                       not any("> 100" in x for x in sqls_for("إجمالي السليم في 2026", getter)))
             finally:
                 config.RAG_EXAMPLES_ALLOW_LITERALS = old_flag
+            # عتبة الأمثلة مستقلة، ولا يُؤهِّل التطابق اللفظي مثالاً وحده
+            qq = "إجمالي القطع السليمة عميل"
+            old_min, had_ex = config.RAG_MIN_SCORE, hasattr(config, "RAG_EXAMPLE_MIN_SCORE")
+            old_ex = getattr(config, "RAG_EXAMPLE_MIN_SCORE", None)
+            try:
+                config.RAG_MIN_SCORE, config.RAG_EXAMPLE_MIN_SCORE = 0.2, 0.2
+                both = retrieve(dbp, qq, ("column", "example"), schema=schema, table_getter=getter)
+                config.RAG_EXAMPLE_MIN_SCORE = 0.999
+                strict = retrieve(dbp, qq, ("column", "example"), schema=schema, table_getter=getter)
+            finally:
+                config.RAG_MIN_SCORE = old_min
+                if had_ex:
+                    config.RAG_EXAMPLE_MIN_SCORE = old_ex
+                else:
+                    del config.RAG_EXAMPLE_MIN_SCORE
+            check("عتبة الأمثلة مستقلة: عالية فتسقط الأمثلة وتبقى الأعمدة",
+                  any(h.kind == "example" for h in both) and any(h.kind == "column" for h in both)
+                  and not any(h.kind == "example" for h in strict) and any(h.kind == "column" for h in strict))
+            check("build_column_text: الوصف قبل الاسم وبلا الدور",
+                  build_column_text("اجمالي_وزن_السليم", description="وزن القطع", role="measure", unit="كجم")
+                  == "وزن القطع | اجمالي وزن السليم | كجم")
+            ph = _query_phrases(sanitize_question("ما إجمالي الإنتاج الجيد لكل عميل؟ 2026"), 8)
+            check("_query_phrases: الثنائية أولاً بلا كلمات وقف", ph[:1] == ["الإنتاج الجيد"] and "عميل" in ph and "إجمالي" not in ph)
+            config.RAG_PHRASE_QUERIES = False
+            try:
+                off = retrieve(dbp, "وزن القطع السليمة", ("column",), schema=schema, min_score=0.2)
+            finally:
+                del config.RAG_PHRASE_QUERIES
+            check("RAG_PHRASE_QUERIES=False يعمل", bool(off) and off[0].column == "اجمالي_وزن_السليم")
+
             changed = {"brass": {"columns": {"السليم": "REAL", "العميل": "TEXT", "الهالك": "REAL"}, "sample": []}}
             hits = retrieve(dbp, "إجمالي القطع السليمة لكل عميل", ("example",), schema=changed,
                             table_getter=getter, min_score=0.2, k=10)
