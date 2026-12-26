@@ -17,6 +17,8 @@ core/knowledge_manager.py
   وأرقام نصه يجب أن تُوجد في نتيجة ذلك الاستعلام (أو تُشتق منها حسابياً)، وإلا
   يُرفض. يُخزَّن معه الـ SQL ولقطة صغيرة من النتيجة.
 الطبقتان ب وج تُرسلان temperature=0.0 صراحةً ولا تعتمدان على إعدادات المشروع.
+prompt خطة الطبقة ج يُبنى في ai/merged_prompt_builder.py لكل المحركات، ونص
+_table_block هو العقد الذي يقرأه ذلك الملف لدمج أوصاف الأعمدة في SCHEMA.
 
 🆕 طبقة RAG الدلالية (LAYER_RAG — ليست ضمن ALL_LAYERS):
 ----------------------------------------------------------
@@ -53,20 +55,17 @@ DuckDB يدعم MEDIAN(col) مباشرة.
 
 🆕 وضع Ollama الخفيف (lite) للطبقتين ب وج:
 ---------------------------------------------
-lite = ai.engine من نوع OllamaEngine (_is_local). المحركات السحابية بلا أي
-تغيير. النماذج المحلية الصغيرة (num_ctx≈4096) تقتطع بداية الـ prompt (حيث
-القواعد) وتقطع ردودها، فمع Ollama فقط:
+lite = ai.engine من نوع OllamaEngine (_is_local). النماذج المحلية الصغيرة
+(num_ctx≈4096) تقتطع بداية الـ prompt (حيث القواعد) وتقطع ردودها، فمع Ollama فقط:
   - الطبقة ب: دفعة أعمدة OLLAMA_SEMANTIC_CHUNK_COLUMNS (6) بدل 20 في استدعاء
     واحد، وقواعد إنجليزية مختصرة (_SEMANTIC_RULES_LITE ≤ 40% من الأصل)، وقيم
     فئوية/عينات صفوف أقل في الـ prompt. ملاحظة جودة تُسجَّل لو لم يغطِّ الرد
     كل أعمدة الدفعة (يحدث مع الرد المقطوع المُصلَح).
-  - الطبقة ج: prompt الخطة مضغوط (قواعد lite + schema مقلَّص بأول
-    OLLAMA_MAX_TABLES جداول مع أولوية الأعمدة الرقمية والتاريخية + COLUMN
-    NAMES + سياق معرفة بسقف OLLAMA_KNOWLEDGE_MAX_CHARS) ضمن ميزانية الأحرف
-    (num_ctx − OLLAMA_NUM_PREDICT_KNOWLEDGE) × 2.2 × 0.85 مع سقف 74% من
-    num_ctx؛ وعدد استعلامات الخطة OLLAMA_INSIGHT_QUERIES بدل
-    KNOWLEDGE_INSIGHT_QUERIES؛ ومرحلة الكتابة تعرض حتى OLLAMA_ANSWER_ROWS صفاً
-    لكل استعلام (التحقق من الأرقام يبقى على النتيجة كاملة).
+  - الطبقة ج: prompt الخطة مضغوط (قواعد lite + schema مقلَّص يحمل معرفة الأعمدة
+    ضمن ميزانية الأحرف — راجع merged_prompt_builder.build_insight_plan_prompt)؛
+    وعدد استعلامات الخطة OLLAMA_INSIGHT_QUERIES بدل KNOWLEDGE_INSIGHT_QUERIES؛
+    ومرحلة الكتابة تعرض حتى OLLAMA_ANSWER_ROWS صفاً لكل استعلام (التحقق من
+    الأرقام يبقى على النتيجة كاملة).
   - كل الطلبات (_send_ai): max_output_tokens=OLLAMA_NUM_PREDICT_KNOWLEDGE
     وjson_mode=True (format="json" في Ollama — لا JSON Schema).
   - الردود (_ask_json): engine.extract_json_object بدل json.loads المباشر — يتحمل
@@ -133,7 +132,7 @@ from config import (
     KNOWLEDGE_INSIGHT_QUERIES, KNOWLEDGE_INSIGHT_SNAPSHOT_ROWS,
     KNOWLEDGE_JOB_STALE_MINUTES, KNOWLEDGE_MAX_CORRELATIONS,
     OLLAMA_SEMANTIC_CHUNK_COLUMNS, OLLAMA_NUM_PREDICT_KNOWLEDGE,
-    OLLAMA_INSIGHT_QUERIES, OLLAMA_KNOWLEDGE_MAX_CHARS, OLLAMA_ANSWER_ROWS,
+    OLLAMA_INSIGHT_QUERIES, OLLAMA_ANSWER_ROWS,
     OLLAMA_CHARS_PER_TOKEN,
 )
 
@@ -163,7 +162,6 @@ _LITE_TOP_VALUES = 6                 # قيم فئوية/عينات لكل عم�
 _LITE_BUDGET_RATIO = 0.85            # نفس ثوابت ai/prompt_builder (ميزانية أحرف الـ prompt)
 _LITE_MAX_CTX_FRACTION = 0.74
 _DEFAULT_LITE_NUM_CTX = 4096
-_LITE_COLUMN_TRIM_STEPS = (12, 8, 6)
 
 # 🆕 نقاط إضافية لعمود استرجعه RAG دلالياً في build_context (نفس وزن مطابقة اسم
 # العمود في ai/lite_context.select_schema، فيبقى اللفظي أساساً والدلالي معزِّزاً)
@@ -780,7 +778,7 @@ def _str_list(value, max_items: int, limit: int) -> list:
 @trace_calls
 def _lite_budget_chars(ai) -> int:
     """
-    ميزانية أحرف prompts الطبقتين ب وج في lite: (num_ctx − OLLAMA_NUM_PREDICT_KNOWLEDGE)
+    ميزانية أحرف prompt كتابة الـ insights في lite: (num_ctx − OLLAMA_NUM_PREDICT_KNOWLEDGE)
     × OLLAMA_CHARS_PER_TOKEN × 0.85، بسقف 74% من num_ctx × OLLAMA_CHARS_PER_TOKEN
     (نفس منطق PromptBuilder._lite_budget_chars لكن بسقف رد المعرفة).
     """
@@ -1007,7 +1005,7 @@ _INSIGHT_PLAN_RULES = """أنت محلل بيانات محترف. مهمتك: ا
    (حسب الشهر أو السنة)، قيم شاذة (تجميع/عدّ لما يتجاوز المتوسط بعدة انحرافات)، مقارنة بين فئات، فجوات (فترات أو قيم مفقودة).
 3. كل SQL هو SELECT فقط، متوافق مع DuckDB، ويستخدم الجداول والأعمدة الموجودة في SCHEMA بأسمائها حرفياً.
 4. استخدم التجميع (GROUP BY مع SUM/AVG/COUNT) بدل إرجاع الصفوف الخام، وأعطِ كل عمود ناتج اسماً واضحاً (AS).
-5. استعن بقسم DATA CONTEXT لمعرفة أسماء القيم الفئوية وطريقة التجميع الصحيحة وتحذيرات كل عمود.
+5. استعن بأوصاف الأعمدة في SCHEMA وبقسم DATA CONTEXT لمعرفة القيم الفئوية وطريقة التجميع الصحيحة والتحذيرات.
 6. لا تكرر استعلاماً بصياغة مختلفة."""
 
 _INSIGHT_WRITE_RULES = """أنت محلل بيانات تكتب استنتاجات (Insights) عربية قصيرة من نتائج استعلامات نُفِّذت فعلاً.
@@ -1023,7 +1021,8 @@ _INSIGHT_WRITE_RULES = """أنت محلل بيانات تكتب استنتاجا
 _INSIGHT_PLAN_RULES_LITE = (
     'Write SQL queries revealing patterns. JSON only: {"queries":[{"title":"Arabic title","sql":"SELECT ..."}]}\n'
     '1-__K__ queries, each a different pattern (concentration, trend by month/year, outliers, comparison). '
-    'SELECT only, DuckDB, exact COLUMN NAMES in double quotes (escape as \\" in JSON), GROUP BY, aliases, no repeats.'
+    'SELECT only, DuckDB, exact column names from SCHEMA in double quotes (escape as \\" in JSON), '
+    'GROUP BY, aliases, no repeats.'
 )
 _INSIGHT_WRITE_RULES_LITE = (
     'Arabic insights from run queries. JSON only: {"insights":[{"title","text":"1-3 sentences",'
@@ -1105,61 +1104,14 @@ def _validate_insight(item, results: dict) -> Optional[dict]:
 
 
 @trace_calls
-def _lite_plan_prompt(km, ai, schema: dict, relations: list) -> tuple:
-    """
-    🆕 prompt خطة الـ insights المضغوط لـ Ollama: RULES (lite) ← SCHEMA ← COLUMN NAMES
-    ← DATA CONTEXT ← JSON PLAN: ضمن _lite_budget_chars. الـ schema يُقلَّص بأول
-    OLLAMA_MAX_TABLES جداول (أولوية الأعمدة الرقمية/التاريخية من المعرفة)، ولو
-    تجاوز الميزانية: يُقلَّص سياق المعرفة ثم تُقصّ الأعمدة (12 ← 8 ← 6 لكل جدول).
-    يرجع (prompt, builder) — builder lite يُستخدم أيضاً لإعادة محاولة SQL فاشل.
-    """
-    from ai.merged_prompt_builder import MergedPromptBuilder as PromptBuilder
-    from ai.lite_context import select_schema, filter_relations
-
-    knowledge_profile = {"semantic": km.get_semantic(), "profile": km.get_profile()}
-    sub = select_schema(schema, "", relations, knowledge_profile)
-    builder = PromptBuilder(
-        schema=sub, relations=filter_relations(relations, sub), ai_rules=None,
-        lite=True, num_ctx=getattr(ai.engine, "num_ctx", None),
-    )
-    rules = _INSIGHT_PLAN_RULES_LITE.replace("__K__", str(OLLAMA_INSIGHT_QUERIES))
-    knowledge = km.build_context("", sub, OLLAMA_KNOWLEDGE_MAX_CHARS, mode="plan", ignore_setting=True)
-
-    def render(sch: dict, kn: str) -> str:
-        parts = [builder._lite_section("RULES", rules),
-                 builder._lite_section("SCHEMA", builder._lite_schema_text(sch)),
-                 builder._lite_section("COLUMN NAMES", builder._lite_names_text(sch))]
-        if kn:
-            parts.append(builder._lite_section("DATA CONTEXT", knowledge_rules() + "\n\n" + kn))
-        parts.append("JSON PLAN:")
-        return "\n\n".join(parts)
-
-    def knowledge_rules() -> str:
-        from ai.prompt_builder import KNOWLEDGE_RULES_LITE
-        return KNOWLEDGE_RULES_LITE
-
-    budget = _lite_budget_chars(ai)
-    cur = sub
-    prompt = render(cur, knowledge)
-    if len(prompt) > budget and knowledge:
-        base = render(cur, "")
-        room = budget - len(base) - len(knowledge_rules()) - 60
-        knowledge = builder._limit_text(knowledge, room) if room >= 300 else ""
-        prompt = render(cur, knowledge)
-    if len(prompt) > budget:
-        for m in _LITE_COLUMN_TRIM_STEPS:
-            cur = builder._lite_trim_schema("", m)
-            prompt = render(cur, knowledge)
-            if len(prompt) <= budget:
-                break
-    if len(prompt) > budget:
-        logger.warning("Lite insight-plan prompt over budget: %d > %d chars", len(prompt), budget)
-    return prompt, builder
-
-
-@trace_calls
 def _layer_c(db, km, ai, start: float) -> dict:
-    from ai.prompt_builder import PromptBuilder, SQL_COMMON_CONSTRAINTS
+    """
+    الطبقة ج: خطة استعلامات من AI، ثم تنفيذها، ثم كتابة insights من نتائجها
+    والتحقق من أرقامها، ثم استبدال الـ insights المخزَّنة بالمقبول منها.
+    """
+    # استيراد متأخر: merged_prompt_builder يقرأ قواعد الخطة من هذه الوحدة
+    from ai.merged_prompt_builder import build_insight_plan_prompt, merged_cloud_insight_plan
+
     schema = db.get_schema()
     if not schema:
         return {"ok": False, "error": "لا توجد جداول لتوليد الـ insights"}
@@ -1168,21 +1120,10 @@ def _layer_c(db, km, ai, start: float) -> dict:
 
     if lite:
         max_queries = OLLAMA_INSIGHT_QUERIES
-        from ai.merged_prompt_builder import build_insight_plan_prompt
         prompt, builder = build_insight_plan_prompt(km, ai, schema, relations)
     else:
         max_queries = KNOWLEDGE_INSIGHT_QUERIES
-        builder = PromptBuilder(schema=schema, relations=relations, ai_rules=None)
-        ctx = km.build_context("", schema, KNOWLEDGE_CONTEXT_MAX_CHARS, mode="plan", ignore_setting=True)
-
-        parts = [builder._section("RULES", _INSIGHT_PLAN_RULES.replace("__K__", str(KNOWLEDGE_INSIGHT_QUERIES))),
-                 builder._section("SQL CONSTRAINTS", SQL_COMMON_CONSTRAINTS),
-                 builder._section("SCHEMA", builder._build_schema())]
-        if relations:
-            parts.append(builder._section("RELATIONS", builder._build_relations()))
-        parts.extend(builder._knowledge_parts(ctx))
-        parts.append("JSON PLAN:")
-        prompt = "\n\n".join(parts)
+        prompt, builder = merged_cloud_insight_plan(km, lite, "", None, schema, relations)
 
     r = _send_ai(ai, prompt, start)
     if not r["ok"]:
@@ -1228,7 +1169,7 @@ def _layer_c(db, km, ai, start: float) -> dict:
 
 @trace_calls
 def _write_insights_cloud(builder, ai, results: dict, start: float) -> dict:
-    """مرحلة كتابة الـ insights للمحركات السحابية (السلوك الأصلي بلا تغيير)."""
+    """مرحلة كتابة الـ insights للمحركات السحابية."""
     data = []
     for i, ev in results.items():
         df = ev["df"]
@@ -1679,6 +1620,10 @@ class KnowledgeManager:
     @staticmethod
     @trace_calls
     def _table_block(alias, prof, sem, colscore: dict, mode: str, send_values: bool) -> str:
+        """
+        كتلة جدول واحد: سطر "جدول ..." ثم العلاقات ثم سطر "- عمود (دور): ..." لكل
+        عمود. MergedPromptBuilder يقرأ هذه الصيغة حرفياً.
+        """
         st = (sem or {}).get("table") or {}
         t = (prof or {}).get("table") or {}
         stale = " [قد تكون قديمة]" if (st.get("stale") or t.get("stale")) else ""
