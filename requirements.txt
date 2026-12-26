@@ -12,3 +12,4 @@ python-bidi>=0.6.6
 plotly
 Pillow>=10.0.0
 sentence-transformers
+edge-tts==7.4.2

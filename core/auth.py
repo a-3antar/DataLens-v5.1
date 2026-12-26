@@ -41,8 +41,8 @@ delete_account() لا يحذف بيانات المستخدم نهائياً من
      بالكامل إلى data/deleted_users/{user_id}_{timestamp}/ عبر
      shutil.move (نقل فعلي، وليس نسخ، لتفادي مضاعفة المساحة).
   2. تُحذف كل صفوف المستخدم من users.db (users, sessions,
-     user_api_keys, verification_codes) فوراً — الحساب يصبح غير قابل
-     لتسجيل الدخول أو الاستخدام من هذه اللحظة.
+     user_api_keys, verification_codes, user_voice_settings) فوراً —
+     الحساب يصبح غير قابل لتسجيل الدخول أو الاستخدام من هذه اللحظة.
   3. يُسجَّل صف في جدول pending_deletions يحمل مسار الأرشيف وتاريخ
      الحذف الفعلي (purge_at = تاريخ الحذف + 30 يوماً).
 
@@ -56,6 +56,15 @@ purge_expired_deletions() — تُستدعى دورياً (من main.py عند �
 للحماية من الحذف الخاطئ فقط (يمكن استعادتها يدوياً من القرص خلال
 الشهر لو لزم الأمر)، وليست ميزة استرجاع ذاتية للمستخدم.
 
+🆕 إعدادات الصوت (user_voice_settings):
+----------------------------------------
+صف واحد لكل مستخدم، مستقل عن المشروعات: الإعدادات كـ JSON (يتولّى
+ai.speech_manager.normalize_settings تصحيحها)، ومفاتيح مزودي الصوت
+مُشفَّرة. لا تُحفظ في user_api_keys عمداً، لأن get_last_used_engine
+تعتمد على أحدث صف فيه. لو لم يُحفظ مفتاح صوت خاص لـ groq/gemini
+يُستخدم مفتاح المحرك المحفوظ للمستخدم. دوال المفاتيح بلا trace_calls
+عمداً حتى لا تصل المفاتيح إلى اللوج.
+
 🧹 تنظيف: حُذفت get_user_by_token()، get_all_users()، user_exists()
 — الثلاثة كانت غير مستخدمة في أي مكان بالمشروع (التحقق من الجلسة في
 الواجهة يعتمد على وجود "token" في st.session_state مباشرة بدون إعادة
@@ -66,6 +75,7 @@ purge_expired_deletions() — تُستدعى دورياً (من main.py عند �
 
 from core.logger_config import trace_calls
 
+import json
 import sqlite3
 import shutil
 import uuid
@@ -92,6 +102,11 @@ ACCOUNT_PURGE_DAYS = 30
 CODE_EXPIRE_MINUTES = 15
 
 _VALID_PURPOSES = {"verify_email", "change_email", "reset_password"}
+
+# مزودو الصوت الذين يُحفظ لهم مفتاح، وعمود كل منهم (قائمة ثابتة)
+_VOICE_KEY_COLUMNS = {"groq": "groq_key", "gemini": "gemini_key", "azure": "azure_key"}
+# المزودون الذين يمكن الرجوع فيهم لمفتاح محرك AI المحفوظ
+_VOICE_KEY_ENGINE_FALLBACK = {"groq", "gemini"}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -180,6 +195,16 @@ def _init_users_db() -> None:
                 expires_at   TEXT NOT NULL,
                 created_at   TEXT NOT NULL
             );
+
+            -- 🆕 إعدادات الصوت لكل مستخدم — المفاتيح مُشفَّرة.
+            CREATE TABLE IF NOT EXISTS user_voice_settings (
+                user_id    TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                settings   TEXT NOT NULL DEFAULT '{}',
+                groq_key   TEXT NOT NULL DEFAULT '',
+                gemini_key TEXT NOT NULL DEFAULT '',
+                azure_key  TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
         """)
         conn.commit()
 
@@ -230,6 +255,11 @@ class AuthManager:
         # استعادة كلمة مرور منسية:
         auth.request_password_reset("admin")
         auth.reset_password_with_code("admin", "123456", "new_password")
+
+        # إعدادات الصوت:
+        auth.save_voice_settings(user_id, {"enabled": True}, keys={"groq": "gsk_..."})
+        auth.get_voice_settings(user_id)
+        auth.get_voice_key(user_id, "groq")
     """
 
     @trace_calls
@@ -747,7 +777,7 @@ class AuthManager:
         2. نقل data/projects/{user_id} (إن وُجد) إلى
            data/deleted_users/{user_id}_{timestamp}/.
         3. حذف صفوف المستخدم من users/sessions/user_api_keys/
-           verification_codes.
+           verification_codes/user_voice_settings.
         4. تسجيل صف في pending_deletions لحذف الأرشيف نهائياً بعد
            ACCOUNT_PURGE_DAYS يوماً (عبر purge_expired_deletions).
 
@@ -786,6 +816,7 @@ class AuthManager:
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM user_api_keys WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM verification_codes WHERE user_id = ?", (user_id,))
+                conn.execute("DELETE FROM user_voice_settings WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
                 # تسجيل الأرشفة المعلّقة فقط لو كان هناك فعلياً مجلد أُرشِف
@@ -924,3 +955,85 @@ class AuthManager:
         except sqlite3.Error as e:
             logger.error("get_last_used_engine error: %s", e)
             return None
+
+    # ──────────────────────────────────────────────────────────
+    #  🆕 إعدادات الصوت لكل مستخدم
+    # ──────────────────────────────────────────────────────────
+
+    @trace_calls
+    def get_voice_settings(self, user_id: str) -> dict:
+        """
+        الإعدادات المحفوظة كما هي (بلا مفاتيح)، أو {} لو لم يُحفظ شيء أو
+        تعذرت القراءة. الافتراضيات يضيفها speech_manager.normalize_settings.
+        """
+        try:
+            with _connect() as conn:
+                row = conn.execute(
+                    "SELECT settings FROM user_voice_settings WHERE user_id = ?",
+                    (user_id,)
+                ).fetchone()
+            data = json.loads(row["settings"]) if row else {}
+            return data if isinstance(data, dict) else {}
+        except (sqlite3.Error, ValueError) as e:
+            logger.error("get_voice_settings error: %s", e)
+            return {}
+
+    def save_voice_settings(self, user_id: str, settings: dict, keys: dict = None) -> dict:
+        """
+        حفظ الإعدادات، وأي مفاتيح مُمرَّرة: {"groq"|"gemini"|"azure": "..."}.
+        المزود غير الموجود في keys (أو قيمته None) يبقى مفتاحه كما هو،
+        و"" يمسح المفتاح.
+
+        يرجع: {"ok": True} أو {"ok": False, "error": "..."}
+        """
+        try:
+            values = {"settings": json.dumps(settings, ensure_ascii=False),
+                      "updated_at": _now_str()}
+            for provider, key in (keys or {}).items():
+                column = _VOICE_KEY_COLUMNS.get(provider)
+                if column and key is not None:
+                    key = key.strip()
+                    values[column] = encrypt_value(key) if key else ""
+
+            # أسماء الأعمدة من قوائم ثابتة فقط — القيم تمر كمعاملات
+            columns = ", ".join(values)
+            marks = ", ".join("?" * len(values))
+            updates = ", ".join(f"{c} = excluded.{c}" for c in values)
+            with _connect() as conn:
+                conn.execute(
+                    f"INSERT INTO user_voice_settings (user_id, {columns}) "
+                    f"VALUES (?, {marks}) "
+                    f"ON CONFLICT(user_id) DO UPDATE SET {updates}",
+                    (user_id, *values.values())
+                )
+                conn.commit()
+            logger.info("Voice settings saved for user %s", user_id)
+            return {"ok": True}
+        except Exception as e:
+            logger.error("save_voice_settings error: %s", type(e).__name__)
+            return {"ok": False, "error": "تعذر حفظ إعدادات الصوت"}
+
+    def get_voice_key(self, user_id: str, provider: str, fallback: bool = True) -> str:
+        """
+        مفتاح مزود الصوت كنص صريح، أو "". مع fallback يُستخدم لـ
+        groq/gemini مفتاح محرك AI المحفوظ لو لم يوجد مفتاح صوت خاص.
+        """
+        column = _VOICE_KEY_COLUMNS.get(provider)
+        if not column:
+            return ""
+        try:
+            with _connect() as conn:
+                row = conn.execute(
+                    f"SELECT {column} AS k FROM user_voice_settings WHERE user_id = ?",
+                    (user_id,)
+                ).fetchone()
+                if (not row or not row["k"]) and fallback and provider in _VOICE_KEY_ENGINE_FALLBACK:
+                    row = conn.execute(
+                        "SELECT api_key AS k FROM user_api_keys "
+                        "WHERE user_id = ? AND engine_name = ?",
+                        (user_id, provider)
+                    ).fetchone()
+            return decrypt_value(row["k"]) if row and row["k"] else ""
+        except Exception as e:
+            logger.error("get_voice_key error: %s", type(e).__name__)
+            return ""

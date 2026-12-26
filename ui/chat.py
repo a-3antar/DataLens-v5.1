@@ -96,6 +96,15 @@ project.db بنفس chat_id)، ثم st.rerun() — فلا يُعاد استدع�
 expander داخلي. وسطر caption قصير خارج الـ expander يلخّص العدد. بدون المفتاح (RAG موقوف،
 وهو الافتراضي) لا يظهر شيء ولا يتغير أي سلوك. السياق للفهم فقط: كل رقم في الإجابة من DuckDB.
 
+🆕 التفاعل الصوتي (اختياري، يُفعَّل من إعدادات المستخدم):
+-----------------------------------------------------------
+- السؤال: ميكروفون داخل مربع المحادثة → _fill_box_from_recording تحوّل
+  التسجيل إلى نص داخل المربع نفسه → مراجعة وتعديل → Enter.
+- الإجابة: _render_listen_controls — «استمع/إيقاف» لكل بطاقة، والصوت
+  لا يُولَّد إلا عند الضغط ويُخزَّن في session_state (لا داخل item، حتى
+  لا تصل بايتاته إلى trace_calls).
+- أي فشل صوتي يظهر كرسالة ولا يمس المحادثة النصية.
+
 لا تغيير على أي من ai.ai_manager.AIManager.tell_story/answer_question ولا
 على core.query_engine — فقط طبقة العرض.
 """
@@ -107,6 +116,7 @@ import re
 import uuid
 import html
 import hashlib
+import logging
 
 import streamlit as st
 import pandas as pd
@@ -116,9 +126,11 @@ from ui.menu import action_menu, menu_divider
 from ui.common import (
     apply_rtl, apply_theme_css, require_login, require_project, sidebar_header,
     format_local_dt, notify, get_chart_theme, apply_plotly_theme,
-    render_themed_table,
+    render_themed_table, THEME_COLORS,
 )
 from ai.ai_manager import build_ai_manager
+from ai import speech_manager as speech
+from core.auth import AuthManager
 from core.dashboard_cells.cells import _build_chart_figure, _apply_chart_layout_tweaks
 from core.value_resolver import LEVEL_LABELS
 from config import CHART_TYPES, QA_ANSWER_LENGTHS, QA_DEFAULT_ANSWER_LENGTH
@@ -144,6 +156,10 @@ _SCROLL_TO_ITEM_KEY = "_chat_scroll_to_item"
 _ACTIVE_PROJECT_KEY = "_chat_active_project_id"
 _SCROLL_TO_BOTTOM_KEY = "_chat_scroll_to_bottom"
 _CHAT_PAGE_ENTERED_KEY = "_chat_page_entered"
+
+# 🆕 حالة التفاعل الصوتي
+_TTS_CACHE_KEY = "_tts_cache"          # {item_id: {"sig", "audio", "mime"}}
+_TTS_PLAYING_KEY = "_tts_playing"
 
 # 🆕 أقصى عدد صفوف يُعرض به جدول بيانات Q&A كجدول HTML مُنسَّق
 # (render_themed_table) — أعلى من ذلك يُستخدم st.dataframe التفاعلي
@@ -175,6 +191,8 @@ def _reset_session_thread_state() -> None:
     st.session_state.pop(_SUMMARY_KEY, None)
     st.session_state.pop(_PENDING_SUMMARY_KEY, None)
     st.session_state.pop(_SCROLL_TO_ITEM_KEY, None)
+    st.session_state.pop(_TTS_CACHE_KEY, None)
+    st.session_state.pop(_TTS_PLAYING_KEY, None)
 
 
 @trace_calls
@@ -224,6 +242,10 @@ def _trigger_scroll_to_bottom() -> None:
 @trace_calls
 def _chat_page_css(settings: dict) -> str:
     """تنسيق محلي لواجهة المحادثة دون الاعتماد على CSS خاص غير موجود في common.py."""
+    theme = settings.get("theme", "ocean_dark")
+    colors = THEME_COLORS.get(theme) or settings.get("custom_theme_colors") or {}
+    card = colors.get("card", "#FFFFFF")
+    text = colors.get("text", "#1F2937")
     return """
     <style>
       [data-testid="stMainBlockContainer"] {
@@ -246,12 +268,55 @@ def _chat_page_css(settings: dict) -> str:
       .chat-assistant-icon { font-size:1.1rem; }
       .chat-status-ok { color:#16a34a; }
       .chat-status-fail { color:#dc2626; }
-      [data-testid="st-key-chat_composer"] {
-        padding:.4rem 0 .15rem;
-        border-top:1px solid rgba(128,128,128,.22);
-      }
-      [data-testid="stChatInput"] { border-radius:14px; }
-      [data-testid="stChatInput"] textarea { direction:rtl; text-align:right; }
+    </style>
+    """ + _composer_css(card, text)
+
+
+def _composer_css(card: str, text: str) -> str:
+    """
+    مربع المحادثة على شكل كبسولة واحدة: «＋» (الخيارات) يساراً، حقل الكتابة
+    في المنتصف، والميكروفون يميناً. الإطار على الحاوية كلها، وإطار
+    st.chat_input الداخلي مُلغى.
+    """
+    box = ".st-key-chat_composer"
+    return f"""
+    <style>
+      {box} {{
+        direction:ltr; background:{card}; color:{text};
+        border:1px solid rgba(128,128,128,.32); border-radius:18px;
+        padding:.3rem .55rem; box-shadow:0 2px 10px rgba(0,0,0,.06);
+      }}
+      {box}:focus-within {{ border-color:rgba(128,128,128,.6); }}
+      {box} [data-testid="stHorizontalBlock"] {{
+        flex-wrap:nowrap; gap:.25rem; align-items:center;
+      }}
+      {box} [data-testid="stColumn"]:first-child {{
+        flex:0 0 2.6rem !important; width:2.6rem !important; min-width:0 !important;
+      }}
+      {box} [data-testid="stColumn"]:last-child {{
+        flex:1 1 auto !important; width:auto !important; min-width:0 !important;
+      }}
+      {box} [data-testid="stPopover"] button {{
+        width:2.5rem; min-height:2.5rem; padding:0; border:0; border-radius:50%;
+        background:transparent; box-shadow:none; color:{text};
+      }}
+      {box} [data-testid="stPopover"] button:hover {{ background:rgba(128,128,128,.14); }}
+      {box} [data-testid="stPopover"] button p {{ font-size:1.5rem; line-height:1; color:{text}; }}
+      /* إخفاء سهم الـ popover */
+      {box} [data-testid="stPopover"] button [data-testid="stIconMaterial"],
+      {box} [data-testid="stPopover"] button svg {{ display:none; }}
+      {box} [data-testid="stChatInput"],
+      {box} [data-testid="stChatInput"] div {{
+        background:transparent !important; border-color:transparent !important;
+        box-shadow:none !important;
+      }}
+      {box} [data-testid="stChatInput"] textarea {{
+        direction:rtl; text-align:right; color:{text}; caret-color:{text};
+      }}
+      {box} [data-testid="stChatInput"] textarea::placeholder {{ color:{text}; opacity:.55; }}
+      {box} [data-testid="stChatInputMicButton"] {{ color:{text}; }}
+      /* زر الإرسال يظهر فقط عند وجود نص */
+      {box} [data-testid="stChatInputSubmitButton"]:disabled {{ display:none; }}
     </style>
     """
 
@@ -297,6 +362,8 @@ def show_chat():
         notify("محرك AI غير معروف. راجع الإعدادات.", kind="error")
         return
 
+    voice = _load_voice_settings()
+
     # ── سجل الأسئلة/الإجابات (بطاقات متتالية) ──────────────────
     thread = st.session_state[_THREAD_KEY]
     if not thread:
@@ -312,11 +379,11 @@ def show_chat():
         )
     else:
         for item in thread:
-            _render_qa_card(db, ai, settings, item)
+            _render_qa_card(db, ai, settings, item, voice)
 
     # شريط الكتابة والخيارات في أسفل المحادثة.
-    # st.chat_input يدعم Enter للإرسال وShift+Enter لسطر جديد.
-    _render_input_area(db, ai, settings)
+    # st.chat_input يدعم Enter للإرسال وShift+Enter لسطر جديد، والتسجيل الصوتي.
+    _render_input_area(db, ai, settings, voice)
 
     if thread and st.session_state.pop(_SCROLL_TO_BOTTOM_KEY, False):
         if _SCROLL_TO_ITEM_KEY not in st.session_state:
@@ -325,6 +392,85 @@ def show_chat():
     # 🆕 بعد أن رُسمت الإجابة ومربع الكتابة بالكامل: تحديث ملخص المحادثة
     # (استفسار AI منفصل، صامت — لا يُعرض للمستخدم).
     _flush_pending_summary(ai)
+
+
+# ══════════════════════════════════════════════════════════════
+#  🆕 التفاعل الصوتي
+# ══════════════════════════════════════════════════════════════
+
+@trace_calls
+def _load_voice_settings() -> dict:
+    """إعدادات المستخدم الصوتية؛ أي خطأ يعني صوتاً معطَّلاً لا صفحة معطَّلة."""
+    try:
+        saved = AuthManager().get_voice_settings(st.session_state.get("user_id"))
+        return speech.normalize_settings(saved)
+    except Exception as e:
+        logging.getLogger(__name__).warning("voice settings load failed: %s", e)
+        return speech.normalize_settings({})
+
+
+def _transcribe_recording(data: bytes, voice: dict) -> dict:
+    """بلا trace_calls: يتعامل مع المفتاح وبايتات الصوت."""
+    try:
+        key = AuthManager().get_voice_key(st.session_state.get("user_id"), voice["stt_provider"])
+        return speech.transcribe(data, voice, key)
+    except Exception as e:
+        logging.getLogger(__name__).warning("transcription failed: %s", type(e).__name__)
+        return {"ok": False, "error": "تعذر تحويل التسجيل إلى نص."}
+
+
+@trace_calls
+def _render_listen_controls(item: dict, voice: dict) -> None:
+    """زرا «استمع/إيقاف» لبطاقة واحدة. الصوت يُولَّد عند الطلب فقط."""
+    item_id = item["id"]
+    try:
+        spoken = speech.build_spoken_text(item["result"], item["result_type"], voice)
+    except Exception as e:
+        logging.getLogger(__name__).warning("spoken summary failed: %s", e)
+        return
+    if not spoken:
+        return
+
+    signature = (spoken, voice["tts_provider"], speech.voice_name(voice), voice["speed"])
+    cache = st.session_state.setdefault(_TTS_CACHE_KEY, {})
+
+    c1, c2, _ = st.columns([1, 1, 3])
+    with c1:
+        play = st.button("🔊 استمع", key=f"tts_play_{item_id}", width="stretch")
+    error = None
+    if play:
+        cached = cache.get(item_id)
+        if not cached or cached["sig"] != signature:
+            with st.spinner("جاري توليد الصوت..."):
+                r = _synthesize_answer(spoken, voice)
+            if r["ok"]:
+                cache[item_id] = {"sig": signature, "audio": r["audio"], "mime": r["mime"]}
+            else:
+                error = r["error"]
+        if not error:
+            st.session_state[_TTS_PLAYING_KEY] = item_id
+    with c2:
+        if st.button("⏹️ إيقاف", key=f"tts_stop_{item_id}", width="stretch",
+                     disabled=st.session_state.get(_TTS_PLAYING_KEY) != item_id):
+            st.session_state.pop(_TTS_PLAYING_KEY, None)
+            st.rerun()
+
+    if error:
+        st.warning(error)
+    elif st.session_state.get(_TTS_PLAYING_KEY) == item_id and item_id in cache:
+        st.audio(cache[item_id]["audio"], format=cache[item_id]["mime"], autoplay=True)
+
+
+def _synthesize_answer(text: str, voice: dict) -> dict:
+    """بلا trace_calls: يتعامل مع المفتاح وبايتات الصوت."""
+    try:
+        key = ""
+        if voice["tts_provider"] == "azure":
+            key = AuthManager().get_voice_key(st.session_state.get("user_id"), "azure")
+        return speech.synthesize(text, voice, key)
+    except Exception as e:
+        logging.getLogger(__name__).warning("synthesis failed: %s", type(e).__name__)
+        return {"ok": False, "error": "تعذر توليد الصوت."}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -384,7 +530,7 @@ def _render_question_reference(db) -> None:
 # ══════════════════════════════════════════════════════════════
 
 @trace_calls
-def _render_input_area(db, ai, settings: dict) -> None:
+def _render_input_area(db, ai, settings: dict, voice: dict) -> None:
     # تطبيق سؤال مختار من المحادثات السابقة قبل إنشاء chat_input.
     if st.session_state.pop(_CLEAR_QUESTION_KEY, False):
         st.session_state[_QUESTION_BOX_KEY] = ""
@@ -395,26 +541,49 @@ def _render_input_area(db, ai, settings: dict) -> None:
     st.session_state.setdefault("_chat_chart_type", "bar")
     st.session_state.setdefault("_chat_answer_length", QA_DEFAULT_ANSWER_LENGTH)
 
-    # حقل السؤال وزر الخيارات في صف واحد.
+    # كبسولة واحدة: زر «＋» ثم حقل السؤال (وبداخله الميكروفون).
     with st.container(key="chat_composer", border=False):
-        input_col, options_col = st.columns([0.88, 0.12], vertical_alignment="bottom")
-        with input_col:
-            question = st.chat_input(
-                "اكتب سؤالك... Enter للإرسال، Shift + Enter لسطر جديد",
-                key=_QUESTION_BOX_KEY,
-                width="stretch",
-            )
+        options_col, input_col = st.columns([0.08, 0.92], vertical_alignment="center")
         with options_col:
             _render_options_popover(db)
+        with input_col:
+            value = st.chat_input(
+                "اكتب رسالتك...",
+                key=_QUESTION_BOX_KEY,
+                accept_audio=bool(voice["enabled"]),
+                width="stretch",
+            )
 
-    if question:
-        _handle_submit(db, ai, settings, question)
+    if value is None:
+        return
+    # بدون تفعيل الصوت يرجع chat_input نصاً، ومعه كائناً فيه text وaudio
+    if isinstance(value, str):
+        _handle_submit(db, ai, settings, value)
+    elif value.audio is not None:
+        _fill_box_from_recording(value.audio.getvalue(), value.text, voice)
+    else:
+        _handle_submit(db, ai, settings, value.text)
+
+
+@trace_calls
+def _fill_box_from_recording(data: bytes, typed: str, voice: dict) -> None:
+    """تسجيل → نص داخل مربع المحادثة للمراجعة والتعديل؛ الإرسال بـ Enter."""
+    with st.spinner("جاري تحويل الصوت إلى نص..."):
+        r = _transcribe_recording(data, voice)
+    if not r["ok"]:
+        # لا نضيّع ما كتبه المستخدم قبل التسجيل
+        if typed.strip():
+            st.session_state[_PREFILL_KEY] = typed
+        st.error(r["error"])
+        return
+    st.session_state[_PREFILL_KEY] = f"{typed.strip()} {r['text']}".strip()
+    st.rerun()
 
 
 @trace_calls
 def _render_options_popover(db) -> None:
     """قائمة خيارات المحادثة بالشكل الموحّد: كل بند يفتح إعداداته تحته."""
-    with action_menu("chat_options", "⚙️ خيارات"):
+    with action_menu("chat_options", "＋"):
         with st.expander("💬 نوع المحادثة"):
             result_type = st.selectbox(
                 "نوع النتيجة", list(_RESULT_TYPE_LABELS.keys()),
@@ -570,7 +739,6 @@ def _flush_pending_summary(ai) -> None:
             st.session_state[_SUMMARY_KEY] = r["summary"]
     except Exception as e:
         # لا نُسقط الصفحة بسبب عملية مساندة
-        import logging
         logging.getLogger(__name__).warning("QA summary update failed: %s", e)
     finally:
         st.session_state.pop(_PENDING_SUMMARY_KEY, None)
@@ -634,6 +802,8 @@ def _handle_submit(db, ai, settings: dict, question: str) -> None:
         "result": result,
     })
     st.session_state[_SCROLL_TO_ITEM_KEY] = chat_id
+    # 🆕 سؤال جديد يوقف أي صوت شغّال
+    st.session_state.pop(_TTS_PLAYING_KEY, None)
 
     if not result["ok"]:
         notify(f"فشل الاستعلام: {result.get('error')}", kind="error")
@@ -656,7 +826,7 @@ def _handle_submit(db, ai, settings: dict, question: str) -> None:
 # ══════════════════════════════════════════════════════════════
 
 @trace_calls
-def _render_qa_card(db, ai, settings: dict, item: dict) -> None:
+def _render_qa_card(db, ai, settings: dict, item: dict, voice: dict) -> None:
     result = item["result"]
     result_type = item["result_type"]
     chart_type = item.get("chart_type", "bar")
@@ -754,6 +924,8 @@ def _render_qa_card(db, ai, settings: dict, item: dict) -> None:
             # أثناء انتظار اختيار المستخدم لا توجد بيانات تُعرض (0 صف)
             if not (resolution and resolution.get("status") == "needs_choice"):
                 _render_answer_body(settings, result, result_type, chart_type, key_prefix=item["id"])
+                if voice["enabled"]:
+                    _render_listen_controls(item, voice)
 
 
 # ══════════════════════════════════════════════════════════════

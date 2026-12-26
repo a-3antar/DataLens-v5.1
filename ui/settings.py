@@ -37,9 +37,15 @@ ai.engine_registry + OpenAICompatibleEngine — لا حاجة لأي كود إض
 غير ذات صلة — بحيث يبدأ المستخدم من مظهر مألوف ويُعدّل عليه بدل
 البدء من الصفر. راجع _seed_custom_color_pickers أدناه للتفاصيل.
 
+🆕 تبويب "🔊 الصوت":
+----------------------
+إعدادات على مستوى المستخدم (users.db) لا المشروع: تفعيل الصوت، اللغة،
+اللهجة، نوع الصوت، السرعة، مزودا STT/TTS ومفاتيحهما، وزر تجربة.
+المفاتيح المحفوظة لا تُعرض في الحقول أبداً.
+
 🆕 تبويب "🗑️ الحساب":
 -----------------------
-تبويب رابع مستقل تماماً عن إعدادات المشروع (لا علاقة له بـ project.db)
+تبويب مستقل تماماً عن إعدادات المشروع (لا علاقة له بـ project.db)
 — يتعامل مباشرة مع core.auth.AuthManager على مستوى المستخدم نفسه:
   - تغيير كلمة المرور: يتطلب كلمة المرور الحالية الصحيحة.
   - حذف الحساب: تأكيد مزدوج (كتابة اسم المستخدم حرفياً + كلمة المرور
@@ -58,6 +64,7 @@ from ui.common import (
     THEME_COLORS, get_chart_theme, apply_plotly_theme, notify,
 )
 from ai.ai_manager import get_engine
+from ai import speech_manager as speech
 from core.auth import AuthManager
 from config import AI_ENGINES, THEMES, COMMON_TIMEZONES, DEFAULT_SETTINGS
 
@@ -75,8 +82,8 @@ def show_settings():
     auth = AuthManager()
     user_id = st.session_state.user_id
 
-    tab_ai, tab_general, tab_theme, tab_account = st.tabs(
-        ["🤖 محرك AI", "⚙️ عام", "🎨 الثيم", "🗑️ الحساب"]
+    tab_ai, tab_general, tab_theme, tab_voice, tab_account = st.tabs(
+        ["🤖 محرك AI", "⚙️ عام", "🎨 الثيم", "🔊 الصوت", "🗑️ الحساب"]
     )
 
     with tab_ai:
@@ -254,8 +261,115 @@ def show_settings():
     with tab_theme:
         _render_theme_tab(db, settings)
 
+    with tab_voice:
+        _render_voice_tab(auth, user_id)
+
     with tab_account:
         _render_account_tab(auth, user_id)
+
+
+# ──────────────────────────────────────────────────────────────
+#  🆕 تبويب الصوت — على مستوى المستخدم (users.db)
+# ──────────────────────────────────────────────────────────────
+
+@trace_calls
+def _voice_select(label: str, options: dict, current: str, key: str, **kwargs) -> str:
+    keys = list(options)
+    return st.selectbox(label, keys, index=keys.index(current),
+                        format_func=lambda k: options[k], key=key, **kwargs)
+
+
+def _voice_key_input(auth: AuthManager, user_id: str, provider: str, label: str):
+    """
+    حقل مفتاح لا يعرض المحفوظ. يرجع: None (لا تغيير) أو "" (مسح) أو
+    المفتاح الجديد. بلا trace_calls لأنه يُرجع مفتاحاً.
+    """
+    saved = bool(auth.get_voice_key(user_id, provider, fallback=False))
+    typed = st.text_input(
+        label, type="password", key=f"voice_key_{provider}",
+        placeholder="يوجد مفتاح محفوظ — اتركه فارغاً للإبقاء عليه" if saved else "",
+    ).strip()
+    if not saved and provider != "azure":
+        if auth.get_voice_key(user_id, provider):
+            st.caption("سيُستخدم مفتاح محرك AI المحفوظ لديك ما لم تُدخل مفتاحاً هنا.")
+    if saved and st.checkbox("حذف المفتاح المحفوظ", key=f"voice_del_{provider}"):
+        return ""
+    return typed or None
+
+
+@trace_calls
+def _render_voice_tab(auth: AuthManager, user_id: str):
+    saved = speech.normalize_settings(auth.get_voice_settings(user_id))
+    st.caption("هذه الإعدادات خاصة بحسابك وتسري على كل مشروعاتك.")
+
+    enabled = st.toggle("تفعيل التفاعل الصوتي في المحادثة", value=saved["enabled"], key="voice_enabled")
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        language = _voice_select("اللغة", speech.LANGUAGES, saved["language"], "voice_language")
+    with c2:
+        dialect = _voice_select("اللهجة العربية", speech.DIALECTS, saved["dialect"],
+                                "voice_dialect", disabled=language != "ar")
+    with c3:
+        gender = _voice_select("نوع الصوت", speech.GENDERS, saved["gender"], "voice_gender")
+    if language == "ar" and dialect == "egyptian":
+        st.caption("اللهجة تغيّر نطق الصوت فقط، ولا تحوّل نص الإجابة إلى العامية.")
+    speed = st.slider("سرعة النطق", speech.MIN_SPEED, speech.MAX_SPEED,
+                      saved["speed"], 0.05, key="voice_speed")
+
+    st.markdown("**🎙️ تحويل الصوت إلى نص**")
+    stt_provider = _voice_select("المزود", speech.STT_PROVIDERS, saved["stt_provider"], "voice_stt")
+    stt_model = st.text_input(
+        "النموذج (اختياري)",
+        value=saved["stt_model"] if stt_provider == saved["stt_provider"] else "",
+        placeholder=speech.DEFAULT_STT_MODELS[stt_provider],
+        key=f"voice_model_{stt_provider}",
+    ).strip()
+    keys = {stt_provider: _voice_key_input(
+        auth, user_id, stt_provider, f"مفتاح {speech.STT_PROVIDERS[stt_provider]}")}
+
+    st.markdown("**🔊 تحويل النص إلى صوت**")
+    tts_provider = _voice_select("المزود", speech.TTS_PROVIDERS, saved["tts_provider"], "voice_tts")
+    azure_region = saved["azure_region"]
+    if tts_provider == "azure":
+        azure_region = st.text_input("منطقة Azure (مثل westeurope)", value=azure_region,
+                                     key="voice_region").strip().lower()
+        keys["azure"] = _voice_key_input(auth, user_id, "azure", "مفتاح Azure Speech")
+    else:
+        st.caption("مجاني بلا مفتاح، لكنه خدمة غير رسمية قد تتوقف مؤقتاً. البديل الرسمي: Azure Speech.")
+
+    st.info("🔒 عند استخدام الصوت يُرسَل تسجيلك إلى مزود التحويل إلى نص، ونص الملخص "
+            "(وقد يتضمن أرقاماً من بياناتك) إلى مزود النطق.")
+
+    current = speech.normalize_settings({
+        "enabled": enabled, "language": language, "dialect": dialect, "gender": gender,
+        "speed": speed, "stt_provider": stt_provider, "stt_model": stt_model,
+        "tts_provider": tts_provider, "azure_region": azure_region,
+    })
+
+    b1, b2 = st.columns(2)
+    with b1:
+        test = st.button("▶️ تجربة الصوت", key="voice_test", width="stretch")
+    with b2:
+        save = st.button("💾 حفظ إعدادات الصوت", key="voice_save", type="primary", width="stretch")
+
+    if test:
+        api_key = ""
+        if tts_provider == "azure":
+            api_key = keys.get("azure") or auth.get_voice_key(user_id, "azure")
+        with st.spinner("جاري توليد الصوت..."):
+            r = speech.synthesize(speech.sample_text(current), current, api_key)
+        if r["ok"]:
+            st.audio(r["audio"], format=r["mime"], autoplay=True)
+        else:
+            st.error(r["error"])
+
+    if save:
+        r = auth.save_voice_settings(user_id, current, keys)
+        if r["ok"]:
+            st.success("تم حفظ إعدادات الصوت")
+        else:
+            st.error(r["error"])
 
 
 # ──────────────────────────────────────────────────────────────
