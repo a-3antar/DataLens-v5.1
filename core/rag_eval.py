@@ -52,15 +52,26 @@ core/rag_eval.py
             (column,example) لتجربة عتبات وأنواع مختلفة بلا تعديل config.py ولا إعادة فهرسة،
             وتُسجَّل في التقرير مع نموذج التضمين وعدد عناصر الفهرس.
 
+🆕 النسخة 3: تجربة نموذج تضمين آخر، وتكرار القياس
+----------------------------------------------------
+  • probe --embed-model : يجرّب نموذج تضمين مختلفاً دون لمس rag.db: تُنسخ نصوص الأعمدة
+            والأمثلة المفهرسة حالياً إلى فهرس مؤقت وتُضمَّن بالنموذج الجديد ثم يُحذف. فتكون
+            النصوص متطابقة والفرق الوحيد هو النموذج. (الفهرسة المباشرة بنموذج آخر كانت
+            ستستبدل متجهات النموذج الحالي لأن مفتاح الجدول لا يشمل اسم النموذج.)
+            يُطبع أيضاً زمن الاسترجاع لكل سؤال للمقارنة بـ RAG_QUERY_BUDGET_SECONDS.
+  • eval --repeat N : يشغّل كل نمط N مرات: متوسط ومدى تطابق الأرقام، وعدد المرات الصحيحة
+            لكل سؤال، وقائمة الأسئلة غير المستقرة. التكرار يقيس الثبات ولا يوسّع العينة.
+
 الاستخدام (من جذر المشروع)
 --------------------------
   python -m core.rag_eval golden --user U --project P [--questions q.json]
   python -m core.rag_eval check  --user U --project P [--questions q.json]
   python -m core.rag_eval init-questions --out rag_questions.json
   python -m core.rag_eval index  --user U --project P [--columns-only]
-  python -m core.rag_eval probe  --user U --project P --questions rag_questions.json [--top 8] [--out probe.md]
+  python -m core.rag_eval probe  --user U --project P --questions rag_questions.json [--top 8] [--out probe.md] \
+                                 [--embed-model st:intfloat/multilingual-e5-base]
   python -m core.rag_eval eval   --user U --project P --questions rag_questions.json \
-                                 [--modes off,on] [--out report.md] [--raw raw.json] \
+                                 [--modes off,on] [--out report.md] [--raw raw.json] [--repeat 3] \
                                  [--min-score 0.8] [--rel-margin 0.08] [--kinds column,example]
   (الخيار -v قبل اسم الأمر يفعّل سجلات INFO: python -m core.rag_eval -v index ...)
 
@@ -85,6 +96,8 @@ import difflib
 import hashlib
 import json
 import logging
+import os
+import sqlite3
 import statistics
 import time
 from datetime import datetime
@@ -108,6 +121,9 @@ _DEFAULT_GOLDEN = _ROOT / "tests" / "golden_prompts.json"
 # تسامح رقمي مطلق عند مطابقة الأرقام (اختلاف تقريب ROUND في SQL لا يُعدّ خطأ)
 _NUM_ABS_TOL = 0.005
 _NUM_REL_TOL = 1e-6
+
+# مهلة استرجاع موسَّعة أثناء probe: نموذج أبطأ يجب ألا تسقط أمثلته بصمت
+_PROBE_BUDGET_SECONDS = 60.0
 
 # أسئلة عامة تُستعمل في golden عند عدم تمرير ملف أسئلة
 _DEFAULT_QUESTIONS = [
@@ -258,6 +274,63 @@ def _ensure_embedder() -> None:
         raise RuntimeError(
             "تعذّر تحميل المضمِّن — غالباً مكتبة sentence-transformers غير مثبَّتة أو لا يوجد إنترنت "
             "لتنزيل النموذج (شغّل الأمر بـ -v لرؤية السبب)")
+
+
+@trace_calls
+def _read_index_items(path: Path) -> list:
+    """نصوص عناصر الفهرس الحالي (بلا متجهات)، الأقدم أولاً."""
+    with contextlib.closing(sqlite3.connect(str(path))) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT kind, scope, table_alias, column_name, text, payload FROM rag_index "
+            "WHERE kind IN ('column', 'example') ORDER BY updated_at").fetchall()
+    return [dict(r) for r in rows]
+
+
+@contextlib.contextmanager
+def _temp_index(db: ProjectDB, spec: str, schema: dict):
+    """
+    فهرس مؤقت بنموذج تضمين آخر: نفس نصوص rag.db الحالي، مُضمَّنة من جديد في ملف منفصل.
+    داخل الـ with يشير config (RAG_EMBED_MODEL وRAG_DB_FILENAME) إلى النموذج والملف
+    المؤقتين، ثم يُحذف الملف. rag.db الأصلي يُقرأ فقط.
+    """
+    from core import rag_index
+    spec = spec.strip()
+    if ":" not in spec:
+        spec = "st:" + spec
+    items = _read_index_items(rag_index._rag_path(db.db_path))
+    tmp_name = f"rag_probe_{hashlib.sha1(spec.encode('utf-8')).hexdigest()[:8]}_{os.getpid()}.db"
+
+    with _config_override(RAG_EMBED_MODEL=spec, RAG_DB_FILENAME=tmp_name):
+        try:
+            with _rag_override(True):
+                _ensure_embedder()
+                print(f"▶ بناء فهرس مؤقت بالنموذج {spec} ({len(items)} عنصر)...")
+                columns: dict = {}
+                for it in items:
+                    if it["kind"] == "column":
+                        columns.setdefault((it["scope"], it["table_alias"]), []).append(
+                            {"column": it["column_name"], "text": it["text"]})
+                for (scope, alias), docs in columns.items():
+                    st = rag_index.sync_columns(db.db_path, alias, docs, scope=scope)
+                    if st["error"]:
+                        raise RuntimeError(f"فشل تضمين أعمدة {alias}: {st['error']}")
+
+                skipped: dict = {}
+                for it in items:
+                    if it["kind"] != "example":
+                        continue
+                    payload = json.loads(it["payload"])
+                    res = rag_index.add_example(
+                        db.db_path, payload.get("question", ""), payload.get("sql", ""), schema,
+                        scope=it["scope"], source=payload.get("source", "live"))
+                    if not res["ok"]:
+                        skipped[res["reason"]] = skipped.get(res["reason"], 0) + 1
+                if skipped:
+                    print(f"⚠ أمثلة لم تُنسخ للفهرس المؤقت: {skipped}")
+            yield spec
+        finally:
+            rag_index._discard(rag_index._rag_path(db.db_path))
 
 
 # ══════════════════════════════════════════════════════════════
@@ -531,11 +604,51 @@ def _summarize(records: list) -> dict:
     }
 
 
+def _is_good(r: dict) -> bool:
+    """ناجح وأرقامه مطابقة (أو بلا مرجع)."""
+    return bool(r["ok"] and r["numbers_match"] is not False)
+
+
+@trace_calls
+def _by_question(runs: list) -> dict:
+    """قائمة تشغيلات → {id: [سجل كل تشغيل]} بترتيب الأسئلة."""
+    out: dict = {}
+    for records in runs:
+        for r in records:
+            out.setdefault(r["id"], []).append(r)
+    return out
+
+
+@trace_calls
+def _unstable(runs: list) -> list:
+    """أسئلة اختلف حكمها (نجاح/تطابق) أو عدد صفوفها بين التشغيلات."""
+    return [qid for qid, recs in _by_question(runs).items()
+            if len({(r["ok"], r["numbers_match"], r["rows"]) for r in recs}) > 1]
+
+
+@trace_calls
+def _numbers_range(runs: list) -> str:
+    """متوسط ومدى نسبة تطابق الأرقام عبر التشغيلات."""
+    pcts = []
+    for records in runs:
+        with_ref = [r for r in records if r["numbers_match"] is not None]
+        if with_ref:
+            pcts.append(100 * sum(1 for r in with_ref if r["numbers_match"]) / len(with_ref))
+    if not pcts:
+        return "—"
+    return f"{statistics.mean(pcts):.0f}% (المدى {min(pcts):.0f}–{max(pcts):.0f}%)"
+
+
 @trace_calls
 def _build_report(meta: dict, results: dict, ref_errors: dict) -> str:
-    """تقرير Markdown: المقاييس، المقارنة لكل سؤال، التراجعات/التحسينات، توزيع الدرجات."""
+    """
+    تقرير Markdown: المقاييس، المقارنة لكل سؤال، التراجعات/التحسينات، توزيع الدرجات.
+    results: {النمط: [تشغيل١, تشغيل٢, ...]} وكل تشغيل قائمة سجلات.
+    """
+    repeat = max(len(runs) for runs in results.values())
     lines = [f"# تقرير قياس RAG — {meta['created_at']}", "",
-             f"• المشروع: {meta['user']}/{meta['project']}  • الأسئلة: {meta['n']}  • الأنماط: {', '.join(results)}", ""]
+             f"• المشروع: {meta['user']}/{meta['project']}  • الأسئلة: {meta['n']}  • الأنماط: {', '.join(results)}"
+             + (f"  • التكرار: {repeat}" if repeat > 1 else ""), ""]
     rag_meta = meta.get("rag")
     if rag_meta and "on" in results:
         lines += [f"• RAG: النموذج {rag_meta.get('model')} • الفهرس: {rag_meta.get('counts')} • "
@@ -544,9 +657,11 @@ def _build_report(meta: dict, results: dict, ref_errors: dict) -> str:
     lines += ["## المقاييس", "",
               "| النمط | نجاح SQL | نتائج فارغة | تطابق الأرقام | متوسط المحاولات | متوسط الزمن (ث) |",
               "| :--- | :---: | :---: | :---: | :---: | :---: |"]
-    for mode, records in results.items():
-        s = _summarize(records)
-        lines.append(f"| {mode} | {s['sql_ok']} | {s['empty']} | {s['numbers']} | {s['tries']} | {s['seconds']} |")
+    for mode, runs in results.items():
+        # عند التكرار: العدّادات على مجموع كل التشغيلات، وتطابق الأرقام متوسط ومدى
+        s = _summarize([r for records in runs for r in records])
+        numbers = _numbers_range(runs) if repeat > 1 else s["numbers"]
+        lines.append(f"| {mode} | {s['sql_ok']} | {s['empty']} | {numbers} | {s['tries']} | {s['seconds']} |")
 
     modes = list(results)
     lines += ["", "## لكل سؤال", "",
@@ -554,7 +669,15 @@ def _build_report(meta: dict, results: dict, ref_errors: dict) -> str:
               "| :--- | " + " | ".join(":---:" for _ in modes) + " |"]
 
     @trace_calls
-    def cell(r: dict) -> str:
+    def cell(recs: list) -> str:
+        r = recs[0]
+        if len(recs) > 1:
+            judged = [x for x in recs if x["numbers_match"] is not None or not x["ok"]]
+            if not judged:
+                return f"{sum(1 for x in recs if x['ok'])}/{len(recs)} نجاح"
+            good = sum(1 for x in recs if _is_good(x))
+            mark = "✔" if good == len(recs) else ("✘" if good == 0 else "⚠")
+            return f"{mark} {good}/{len(recs)}"
         if not r["ok"]:
             return "✘ فشل"
         flag = "فارغ" if r["empty"] else f"{r['rows']} صف"
@@ -562,9 +685,13 @@ def _build_report(meta: dict, results: dict, ref_errors: dict) -> str:
             return flag
         return f"{flag} / {'✔' if r['numbers_match'] else '✘'} أرقام"
 
-    by_id = {m: {r["id"]: r for r in recs} for m, recs in results.items()}
+    by_id = {m: _by_question(runs) for m, runs in results.items()}
     for qid in by_id[modes[0]]:
         lines.append(f"| {qid} | " + " | ".join(cell(by_id[m][qid]) for m in modes) + " |")
+
+    if repeat > 1:
+        lines += ["", "## الأسئلة غير المستقرة", ""]
+        lines += [f"• {mode}: {', '.join(_unstable(runs)) or 'لا يوجد'}" for mode, runs in results.items()]
 
     if "off" in by_id and "on" in by_id:
         regress, improve = [], []
@@ -572,8 +699,9 @@ def _build_report(meta: dict, results: dict, ref_errors: dict) -> str:
             on = by_id["on"].get(qid)
             if on is None:
                 continue
-            was_good = off["ok"] and off["numbers_match"] is not False
-            now_good = on["ok"] and on["numbers_match"] is not False
+            # صحيح = صحيح في أغلب التشغيلات
+            was_good = 2 * sum(map(_is_good, off)) > len(off)
+            now_good = 2 * sum(map(_is_good, on)) > len(on)
             if was_good and not now_good:
                 regress.append(qid)
             elif now_good and not was_good:
@@ -583,7 +711,8 @@ def _build_report(meta: dict, results: dict, ref_errors: dict) -> str:
                   f"• تحسينات (off ✘ ← on ✔): {', '.join(improve) or 'لا يوجد'}"]
 
     dist: dict = {}
-    for r in results.get("on", []):
+    # الاسترجاع حتمي فيكفي التشغيل الأول للتوزيع
+    for r in (results["on"][0] if results.get("on") else []):
         for kind, vals in r["scores"].items():
             dist.setdefault(kind, []).extend(vals)
     if dist:
@@ -600,7 +729,7 @@ def _build_report(meta: dict, results: dict, ref_errors: dict) -> str:
 
 @trace_calls
 def cmd_eval(args) -> int:
-    """تشغيل القياس بين الأنماط المطلوبة وكتابة التقرير (راجع توثيق النسخة 2)."""
+    """تشغيل القياس بين الأنماط المطلوبة وكتابة التقرير (راجع توثيق النسختين 2 و3)."""
     modes = [m.strip().lower() for m in args.modes.split(",") if m.strip()]
     if any(m not in ("off", "on") for m in modes) or not modes:
         print("✘ --modes يقبل off وon فقط (مثال: off,on)")
@@ -608,6 +737,9 @@ def cmd_eval(args) -> int:
     kinds = tuple(k.strip() for k in args.kinds.split(",") if k.strip())
     if not kinds or any(k not in ("column", "example") for k in kinds):
         print("✘ --kinds يقبل column وexample فقط (مثال: column,example)")
+        return 2
+    if args.repeat < 1:
+        print("✘ --repeat يجب أن يكون 1 أو أكثر")
         return 2
     if "on" in modes and not _rag_supported():
         print("✘ وضع on غير متاح: core/rag_index.py غير موجود. شغّل --modes off للحصول على خط الأساس.")
@@ -634,27 +766,33 @@ def cmd_eval(args) -> int:
     qe = QueryEngine(db)
     refs, ref_errors = _load_references(qe, questions)
 
-    results = {}
-    for mode in modes:
-        print(f"▶ تشغيل النمط {mode} ({len(questions)} سؤال)...")
-        if mode == "on":
-            with _config_override(RAG_MIN_SCORE=args.min_score, RAG_REL_MARGIN=args.rel_margin), \
-                    _kinds_override(kinds):
-                results[mode] = _run_mode(ai, questions, refs, override=True)
-        else:
-            results[mode] = _run_mode(ai, questions, refs, override=False)
+    results: dict = {mode: [] for mode in modes}
+    for run_no in range(1, args.repeat + 1):
+        # الأنماط تتناوب داخل كل تكرار كي لا يقع تغيّر ظروف الجهاز على نمط واحد
+        for mode in modes:
+            label = f" — التكرار {run_no}/{args.repeat}" if args.repeat > 1 else ""
+            print(f"▶ تشغيل النمط {mode} ({len(questions)} سؤال){label}...")
+            if mode == "on":
+                with _config_override(RAG_MIN_SCORE=args.min_score, RAG_REL_MARGIN=args.rel_margin), \
+                        _kinds_override(kinds):
+                    results[mode].append(_run_mode(ai, questions, refs, override=True))
+            else:
+                results[mode].append(_run_mode(ai, questions, refs, override=False))
 
     meta = {"created_at": datetime.utcnow().isoformat(timespec="seconds"),
-            "user": args.user, "project": args.project, "n": len(questions), "rag": rag_meta}
+            "user": args.user, "project": args.project, "n": len(questions), "rag": rag_meta,
+            "repeat": args.repeat}
     report = _build_report(meta, results, ref_errors)
     print("\n" + report)
     if args.out:
         Path(args.out).write_text(report, encoding="utf-8")
         print(f"✔ التقرير: {args.out}")
     if args.raw:
-        Path(args.raw).write_text(
-            json.dumps({"meta": meta, "results": results}, ensure_ascii=False, indent=1),
-            encoding="utf-8")
+        # تشغيل واحد: نفس الشكل السابق. مع التكرار: "results" أول تشغيل و"runs" الكل
+        raw = {"meta": meta, "results": {m: runs[0] for m, runs in results.items()}}
+        if args.repeat > 1:
+            raw["runs"] = results
+        Path(args.raw).write_text(json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"✔ النتائج الخام: {args.raw}")
     return 0
 
@@ -700,32 +838,23 @@ def cmd_index(args) -> int:
 
 
 @trace_calls
-def cmd_probe(args) -> int:
-    """
-    ما يسترجعه RAG لكل سؤال بلا أي استدعاء LLM (حد أدنى 0 وبلا قاعدة نسبية) — لمعايرة العتبات.
-    لو للسؤال reference_sql: الأعمدة المرجعية (من استعلامه) تُقارَن بما ظهر في أعلى args.top.
-    """
-    if not _rag_supported():
-        raise RuntimeError("core/rag_index.py غير موجود")
+def _probe_report(db: ProjectDB, mgr: AIManager, schema: dict, questions: list, args) -> str:
+    """تنفيذ probe على الفهرس والنموذج الحاليين في config وإرجاع تقرير Markdown."""
     from core import rag_index
 
-    db = _open_project(args.user, args.project)
-    questions = _load_questions(args.questions)
-    mgr = AIManager(db, _StubCloudEngine())
-    schema = mgr._schema(args.dashboard)
-    if not rag_index.status(db.db_path)["counts"].get("column"):
-        print("✘ فهرس RAG فارغ — شغّل index أولاً")
-        return 2
-
-    lines = ["# تقرير probe — ما يسترجعه RAG", ""]
-    right, wrong, expected_total, found_total = [], [], 0, 0
-    with _rag_override(True), _config_override(RAG_REL_MARGIN=1.0):
+    lines: list = []
+    right, wrong, expected_total, found_total, times = [], [], 0, 0, []
+    with _rag_override(True), \
+            _config_override(RAG_REL_MARGIN=1.0, RAG_QUERY_BUDGET_SECONDS=_PROBE_BUDGET_SECONDS):
         _ensure_embedder()
+        model = rag_index.status()["model"]
         for q in questions:
+            start = time.monotonic()
             hits = rag_index.retrieve(
                 db.db_path, q["question"], ("column", "example"), k=args.top, schema=schema,
                 table_getter=lambda alias, d=args.dashboard: mgr.qe.get_table(alias, d),
                 min_score=0.0)
+            times.append(time.monotonic() - start)
             cols = [(h.table, h.column, h.score) for h in hits if h.kind == "column"]
             exs = [h for h in hits if h.kind == "example"]
 
@@ -753,6 +882,10 @@ def cmd_probe(args) -> int:
                 lines.append("• أمثلة: " + " | ".join(f"«{h.payload.get('question', '')[:40]}» ({h.score:.2f})" for h in exs))
             lines.append("")
 
+    head = ["# تقرير probe — ما يسترجعه RAG", "",
+            f"• النموذج: {model}  • زمن الاسترجاع للسؤال: وسيط {statistics.median(times):.2f}ث، "
+            f"أقصى {max(times):.2f}ث (الميزانية الفعلية {_config.RAG_QUERY_BUDGET_SECONDS}ث)", ""]
+
     if expected_total:
         lines += ["## الخلاصة", "",
                   f"• recall@{args.top} للأعمدة المرجعية: {found_total}/{expected_total} "
@@ -764,7 +897,35 @@ def cmd_probe(args) -> int:
                 "• العتبة المقترحة RAG_MIN_SCORE: بين وسيط غير المرجعي وأدنى المرجعي "
                 "(ملاحظة: الأعمدة المرجعية تشمل كل ما يظهر في SQL مثل أعمدة التجميع، وقد لا يكون "
                 "بعضها مرتبطاً بمعنى السؤال، فالأدنى يُقرأ بحذر)."]
-    report = "\n".join(lines) + "\n"
+    return "\n".join(head + lines) + "\n"
+
+
+@trace_calls
+def cmd_probe(args) -> int:
+    """
+    ما يسترجعه RAG لكل سؤال بلا أي استدعاء LLM (حد أدنى 0 وبلا قاعدة نسبية) — لمعايرة العتبات.
+    لو للسؤال reference_sql: الأعمدة المرجعية (من استعلامه) تُقارَن بما ظهر في أعلى args.top.
+    --embed-model: نفس الفحص على فهرس مؤقت بنموذج تضمين آخر (راجع _temp_index).
+    """
+    if not _rag_supported():
+        raise RuntimeError("core/rag_index.py غير موجود")
+    from core import rag_index
+
+    db = _open_project(args.user, args.project)
+    questions = _load_questions(args.questions)
+    mgr = AIManager(db, _StubCloudEngine())
+    schema = mgr._schema(args.dashboard)
+    if not rag_index.status(db.db_path)["counts"].get("column"):
+        print("✘ فهرس RAG فارغ — شغّل index أولاً")
+        return 2
+
+    if args.embed_model:
+        # الفهرس المؤقت يُبنى على schema كامل (بلا فلتر لوحة) كالفهرس الأصلي
+        with _temp_index(db, args.embed_model, mgr._schema(None)):
+            report = _probe_report(db, mgr, schema, questions, args)
+    else:
+        report = _probe_report(db, mgr, schema, questions, args)
+
     print(report)
     if args.out:
         Path(args.out).write_text(report, encoding="utf-8")
@@ -818,6 +979,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--modes", default="off,on", help="الأنماط: off,on (الافتراضي كلاهما)")
     e.add_argument("--out", help="مسار تقرير Markdown")
     e.add_argument("--raw", help="مسار النتائج الخام JSON")
+    e.add_argument("--repeat", type=int, default=1, help="عدد مرات تشغيل كل نمط (لقياس الثبات)")
     e.add_argument("--min-score", type=float, default=None,
                    help="تجاوز RAG_MIN_SCORE لنمط on فقط (بدون تعديل config.py)")
     e.add_argument("--rel-margin", type=float, default=None,
@@ -836,6 +998,9 @@ def build_parser() -> argparse.ArgumentParser:
     project_args(pr)
     pr.add_argument("--top", type=int, default=8, help="عدد العناصر لكل نوع (الافتراضي 8)")
     pr.add_argument("--out", help="مسار تقرير Markdown")
+    pr.add_argument("--embed-model", default=None,
+                    help="تجربة نموذج تضمين آخر على فهرس مؤقت دون لمس rag.db "
+                         "(مثال: st:intfloat/multilingual-e5-base)")
     pr.set_defaults(func=cmd_probe)
 
     i = sub.add_parser("init-questions", help="كتابة قالب ملف أسئلة")

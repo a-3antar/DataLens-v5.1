@@ -87,18 +87,18 @@ lite = المحرك OllamaEngine. النماذج المحلية لها نافذ�
 المحاولة) تُبنى بقواعد إنجليزية قصيرة (المخرجات بالعربية) وبـ:
 
   ترتيب أقسام prompts SQL والخطة:
-    RULES ← SCHEMA ← COLUMN NAMES ← [DATA CONTEXT] ← VALUES ← HINTS
+    RULES ← SCHEMA ← [DATA CONTEXT] ← VALUES ← HINTS
     ← EXAMPLE ← SUMMARY ← PREVIOUS QUESTIONS ← QUESTION ← REMINDER
   - SCHEMA: الجداول/الأعمدة المقلَّصة التي يمرّرها المستدعي (ai/lite_context.
     select_schema) مع علاقاتها؛ بلا SAMPLE DATA.
-  - COLUMN NAMES: قائمة بيضاء بأسماء الأعمدة مقتبسة (PROMPT_COLUMN_WHITELIST).
+  - SCHEMA: سطر لكل جدول بأسماء مقتبسة (PROMPT_COLUMN_WHITELIST) وأنواعها.
   - VALUES: القيم الفعلية المؤسَّسة من السؤال (lite_context.ground_values)
     تُمرَّر عبر grounded في المُنشئ.
   - HINTS: lite_context.question_hints. EXAMPLE: lite_context.build_example
-    (PROMPT_FEWSHOT_ENABLED؛ في الخطة يُلفّ كخطة JSON بهروب صحيح للاقتباس).
+    (PROMPT_FEWSHOT_ENABLED؛ لمرحلة الخطة فقط كخطة JSON وبلا WHERE).
   - REMINDER: 3 أسطر (PROMPT_RULES_REMINDER) آخر الـ prompt.
   - DATA CONTEXT (المعرفة) بحد OLLAMA_KNOWLEDGE_MAX_CHARS، موضعه بعد
-    COLUMN NAMES (الترتيب المحدد لا يذكره؛ وُضع هنا لأن القيم والسؤال
+    SCHEMA (الترتيب المحدد لا يذكره؛ وُضع هنا لأن القيم والسؤال
     يجب أن يبقيا أقرب ما يمكن لنهاية الـ prompt).
   - لا حدود "─" بين الأقسام في lite ([TITLE] ثم المحتوى مباشرة): الحرف
     المربّع يستهلك توكنات كثيرة بلا فائدة.
@@ -106,9 +106,8 @@ lite = المحرك OllamaEngine. النماذج المحلية لها نافذ�
   ميزانية الأحرف: (num_ctx - num_predict المرحلة) × OLLAMA_CHARS_PER_TOKEN
   × 0.85، مع سقف إضافي 74% من num_ctx×OLLAMA_CHARS_PER_TOKEN (لأن الصيغة
   وحدها تعطي ≈79% لمرحلة SQL، ومعيار القبول < 75%). عند التجاوز يُسقط
-  بالترتيب: EXAMPLE ← HINTS ← SUMMARY ← PREVIOUS ← أعمدة إضافية (قص تدريجي
-  إلى 12 ثم 8 ثم 6 أعمدة لكل جدول مع إبقاء أعمدة VALUES ومفاتيح الربط) ←
-  وكملاذ أخير تقليص/إسقاط سياق المعرفة. لا يُسقط أبداً RULES وSCHEMA الأساسي
+  بالترتيب: EXAMPLE ← HINTS ← SUMMARY ← PREVIOUS ← وكملاذ أخير تقليص/إسقاط
+  سياق المعرفة. الأعمدة لا تُحذف أبداً، ولا يُسقط RULES وSCHEMA
   وVALUES وQUESTION وREMINDER؛ لو بقي الـ prompt فوق الميزانية يُسجَّل
   WARNING ويُرسَل كما هو.
   مرحلتا الإجابة والسرد: يُسقط المعرفة ← الأسئلة السابقة ← الملخص، ثم
@@ -211,8 +210,6 @@ _LITE_SUMMARY_OLD_MAX_CHARS = 800
 _LITE_SUMMARY_QUESTION_MAX_CHARS = 400
 # أقصى طول لرسالة الخطأ في prompt إعادة المحاولة القصير
 _LITE_RETRY_ERROR_MAX_CHARS = 700
-# قص تدريجي للأعمدة (لكل جدول) عند تجاوز الميزانية
-_LITE_COLUMN_TRIM_STEPS = (12, 8, 6)
 # أدنى عدد صفوف لكل مجموعة بيانات عند تقليص الصفوف لضيق الميزانية
 _LITE_ROWS_MIN = 5
 
@@ -244,6 +241,13 @@ SQL_COMMON_CONSTRAINTS = """- الاستعلام للقراءة فقط: SELECT �
 - أسماء الأعمدة العربية أو التي تحتوي مسافات تُكتب كمعرّفات بين علامتي اقتباس مزدوجتين ("العمود")، أما القيم النصية فتُكتب بين علامتي اقتباس مفردتين. يُمنع استخدام backticks (`) إطلاقاً لأن DuckDB لا يقبلها.
 - الجداول المتاحة قد تكون مفلترة مسبقاً بفلاتر خارجية؛ لا تعِد تطبيقها ولا تخمّنها. أضف WHERE فقط للشروط التي ذكرها المستخدم صراحةً."""
 
+# قيود prompts الخطة: بلا بند «استعلام واحد» المناقض لقواعد الخطة، وبلا ما تكرره القواعد
+SQL_PLAN_CONSTRAINTS = """- كل استعلام للقراءة فقط (SELECT أو WITH) وبلا فواصل منقوطة.
+- لا تستخدم LIMIT أو TOP أو FETCH FIRST إلا إذا طلب المستخدم عدداً محدداً من الصفوف.
+- لا تخمّن جداول أو أعمدة أو علاقات ربط غير موجودة.
+- أسماء الأعمدة بين علامتي اقتباس مزدوجتين والقيم النصية بين مفردتين؛ يُمنع backticks (`).
+- الجداول قد تكون مفلترة مسبقاً؛ أضف WHERE فقط لشروط ذكرها المستخدم صراحةً."""
+
 # قسم سياق المعرفة المُضاف للـ prompts (راجع core/knowledge_manager.py::build_context)
 KNOWLEDGE_RULES = (
     "هذا القسم ملف معرفة مُستخرج مسبقاً عن البيانات الكاملة للمشروع (غير مفلترة). "
@@ -255,7 +259,7 @@ KNOWLEDGE_RULES = (
 # ── نسخ إنجليزية مختصرة للوضع الخفيف (Ollama) ─────────────────
 # قيود SQL لمسار lite (تُضمَّن داخل قسم RULES) — المخرجات تبقى بالعربية حيث يلزم.
 SQL_CONSTRAINTS_LITE = """- Read-only: one single SELECT (or WITH ... SELECT). No data changes. No multiple statements.
-- Use table and column names exactly as written in SCHEMA / COLUMN NAMES. Never invent any.
+- Use table and column names exactly as written in SCHEMA. Never invent any.
 - Quote Arabic or spaced column names with double quotes ("col"); text values with single quotes. NEVER use backticks (`).
 - Filter on a text value only if it appears in VALUES or in the question; copy it exactly as written in VALUES.
 - Use GROUP BY with SUM/AVG/COUNT for totals, averages and counts; give every aggregate an alias (AS).
@@ -284,12 +288,12 @@ _LITE_RESULT_HINTS = {
 }
 
 _LITE_SQL_REMINDER = (
-    "1. Copy column names exactly as written in COLUMN NAMES.\n"
+    "1. Copy column names exactly as written in SCHEMA.\n"
     "2. Filter only on values that appear in VALUES or in the question.\n"
     "3. Output ONE SELECT query and nothing else."
 )
 _LITE_PLAN_REMINDER = (
-    "1. Copy column names exactly as written in COLUMN NAMES.\n"
+    "1. Copy column names exactly as written in SCHEMA.\n"
     "2. Filter only on values that appear in VALUES or in the question.\n"
     "3. Output the JSON plan only (escape double quotes inside \"sql\" as \\\")."
 )
@@ -492,12 +496,10 @@ class PromptBuilder:
         lines = []
         for alias, info in self.schema.items():
             cols = info.get("columns", {})
-            lines.append(f"TABLE: {alias}")
-            for col_name, col_type in cols.items():
-                lines.append(f"  - {col_name} ({col_type})")
-            lines.append("")   # سطر فارغ بين الجداول
+            lines.append(f"{alias}(" + ", ".join(
+                f"{self._qi(c)} {t}" for c, t in cols.items()) + ")")
 
-        return "\n".join(lines).rstrip()
+        return "\n".join(lines)
 
     @trace_calls
     def _build_relations(self) -> str:
@@ -587,8 +589,7 @@ class PromptBuilder:
     @trace_calls
     def _section(self, title: str, content: str) -> str:
         """تنسيق قسم في الـ Prompt."""
-        border = "─" * 40
-        return f"[{title}]\n{border}\n{content}"
+        return f"[{title}]\n{content}"
 
     # ──────────────────────────────────────────────────────────
     #  🆕 أمثلة RAG (قسم [EXAMPLES]) — مشتركة بين المسارين
@@ -598,7 +599,7 @@ class PromptBuilder:
     def _example_fits(example: dict, schema: dict) -> bool:
         """
         هل كل جداول المثال وأعمدته موجودة في هذا الـ schema (المقلَّص في lite)؟
-        مثال يشير إلى ما لا يراه النموذج في SCHEMA/COLUMN NAMES يدفعه لتخمين أسماء.
+        مثال يشير إلى ما لا يراه النموذج في SCHEMA يدفعه لتخمين أسماء.
         """
         columns = example.get("columns") or {}
         tables = example.get("tables") or list(columns)
@@ -801,7 +802,7 @@ class PromptBuilder:
 
         parts = [
             self._section("RULES", self._story_plan_rules()),
-            self._section("SQL CONSTRAINTS", SQL_COMMON_CONSTRAINTS),
+            self._section("SQL CONSTRAINTS", SQL_PLAN_CONSTRAINTS),
             self._section("SCHEMA", self._build_schema()),
         ]
         if self.relations:
@@ -1044,7 +1045,7 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
 
         parts = [
             self._section("RULES", self._qa_plan_rules()),
-            self._section("SQL CONSTRAINTS", SQL_COMMON_CONSTRAINTS),
+            self._section("SQL CONSTRAINTS", SQL_PLAN_CONSTRAINTS),
             self._section("SCHEMA", self._build_schema()),
         ]
         if self.relations:
@@ -1528,7 +1529,7 @@ Rules:
             "Reply with valid JSON only (no explanation, no code fences), exactly:\n"
             '{"queries": [{"title": "short Arabic title", "sql": "SELECT ..."}]}\n'
             + count_rule + "\n"
-            "2. SELECT only, DuckDB syntax. Use table and column names exactly as written in COLUMN NAMES, "
+            "2. SELECT only, DuckDB syntax. Use table and column names exactly as written in SCHEMA, "
             "inside double quotes. Never invent a column; if none fits, drop that part. NEVER use backticks.\n"
             "3. Translate every condition of the question into WHERE. Filter on a text value only if it appears "
             "in VALUES or in the question; copy VALUES exactly. Dates: use the real date column with BETWEEN "
@@ -1543,7 +1544,7 @@ Rules:
         user = self._lite_user_rules()
         return text + ("\n" + user if user else "")
 
-    # ── أقسام SCHEMA / COLUMN NAMES / VALUES / EXAMPLE ──
+    # ── أقسام SCHEMA / VALUES / EXAMPLE ──
 
     @trace_calls
     def _lite_schema_text(self, schema: dict) -> str:
@@ -1553,19 +1554,10 @@ Rules:
         lines = []
         for alias, info in schema.items():
             cols = (info or {}).get("columns", {})
-            lines.append(f"{alias}(" + ", ".join(f"{c} {t}" for c, t in cols.items()) + ")")
+            lines.append(f"{alias}(" + ", ".join(
+                f"{self._qi(c) if PROMPT_COLUMN_WHITELIST else c} {t}" for c, t in cols.items()) + ")")
         for r in filter_relations(self.relations, schema):
             lines.append(f"JOIN {r['from_table']}.{r['from_col']} = {r['to_table']}.{r['to_col']}")
-        return "\n".join(lines)
-
-    @trace_calls
-    def _lite_names_text(self, schema: dict) -> str:
-        """القائمة البيضاء: أسماء الجداول وأعمدتها مقتبسة جاهزة للنسخ."""
-        lines = ["Copy these names exactly (columns inside double quotes).",
-                 "Tables: " + ", ".join(schema)]
-        for alias, info in schema.items():
-            cols = (info or {}).get("columns", {})
-            lines.append(f"{alias}: " + ", ".join(self._qi(c) for c in cols))
         return "\n".join(lines)
 
     @trace_calls
@@ -1585,7 +1577,11 @@ Rules:
     @trace_calls
     def _lite_example_text(self, schema: dict, stage: str) -> str:
         """مثال SQL صحيح (أو خطة JSON بهروب صحيح في مرحلة الخطة)؛ فارغ لو لا مثال."""
-        sql = build_example(schema, self.grounded)
+        # في مرحلة SQL لا مثال عام: النماذج الصغيرة تنسخ أعمدته وفلتره. الخطة تبقيه
+        # لتعليم صيغة JSON، وبلا قيم مؤسَّسة (فلا WHERE)
+        if stage != "plan":
+            return ""
+        sql = build_example(schema, None)
         if not sql:
             return ""
         if stage == "plan":
@@ -1595,24 +1591,6 @@ Rules:
         return ("Valid syntax example (copy the style, not the content; answer the real question):\n" + sql)
 
     @trace_calls
-    def _lite_trim_schema(self, question: str, max_columns: int) -> dict:
-        """
-        قص أعمدة الـ schema الحالي إلى max_columns لكل جدول (أولوية: مطابقة
-        السؤال ← مفاتيح الربط ← measure/date...)، مع إبقاء أعمدة VALUES دائماً.
-        """
-        if not self.schema:
-            return {}
-        trimmed = select_schema(
-            self.schema, question, self.relations, None,
-            max_tables=len(self.schema), max_columns=max_columns,
-        )
-        out = {}
-        for alias, info in self.schema.items():
-            full = (info or {}).get("columns") or {}
-            keep = set((trimmed.get(alias) or {}).get("columns", {}))
-            keep |= set((self.grounded.get(alias) or {})) & set(full)
-            out[alias] = {"columns": {c: t for c, t in full.items() if c in keep}, "sample": []}
-        return out
 
     # ── المُجمِّع العام لـ prompts SQL والخطة ──
 
@@ -1631,7 +1609,7 @@ Rules:
     ) -> str:
         """
         يجمّع prompt مسار lite بالترتيب المحدد ويطبّق الميزانية (راجع توثيق الوحدة):
-        RULES ← SCHEMA ← COLUMN NAMES ← [DATA CONTEXT] ← VALUES ← HINTS ← EXAMPLE(S)
+        RULES ← SCHEMA ← [DATA CONTEXT] ← VALUES ← HINTS ← EXAMPLE(S)
         ← SUMMARY ← PREVIOUS QUESTIONS ← QUESTION ← REMINDER ← cue.
 
         🆕 EXAMPLES (أمثلة RAG): لو وُجدت أمثلة صالحة لهذا الـ schema تحلّ محل EXAMPLE في
@@ -1654,8 +1632,6 @@ Rules:
         def render(sch: dict, keep: dict, kn: str) -> str:
             parts = [self._lite_section("RULES", rules),
                      self._lite_section("SCHEMA", self._lite_schema_text(sch))]
-            if PROMPT_COLUMN_WHITELIST and sch:
-                parts.append(self._lite_section("COLUMN NAMES", self._lite_names_text(sch)))
             if kn:
                 parts.append(self._lite_section("DATA CONTEXT", KNOWLEDGE_RULES_LITE + "\n\n" + kn))
             values = self._lite_values_text(sch)
@@ -1707,16 +1683,7 @@ Rules:
                 if len(prompt) <= budget:
                     break
 
-        # ٢) أعمدة إضافية: قص تدريجي (12 ← 8 ← 6 لكل جدول)
-        if len(prompt) > budget and schema:
-            for m in _LITE_COLUMN_TRIM_STEPS:
-                cur_schema = self._lite_trim_schema(question, m)
-                dropped.append(f"columns<={m}")
-                prompt = render(cur_schema, keep, knowledge)
-                if len(prompt) <= budget:
-                    break
-
-        # ٣) ملاذ أخير: تقليص/إسقاط سياق المعرفة
+        # ٢) ملاذ أخير (الأعمدة لا تُحذف أبداً): تقليص/إسقاط سياق المعرفة
         if len(prompt) > budget and knowledge:
             base = render(cur_schema, keep, "")
             room = budget - len(base) - len(KNOWLEDGE_RULES_LITE) - 60
@@ -1755,7 +1722,7 @@ Rules:
         rules = (
             "The SQL query below failed. Output ONLY the corrected DuckDB SQL (one SELECT or WITH ... SELECT): "
             "no explanation, no markdown.\n"
-            "Use column names exactly as written in COLUMN NAMES (inside double quotes). Never invent names, "
+            "Use column names exactly as written in SCHEMA (inside double quotes). Never invent names, "
             "never translate them, never put a dot or prefix before them. NEVER use backticks.\n"
             "Filter on a text value only if it was in the user's question; no LIMIT unless asked."
         )
@@ -1764,7 +1731,7 @@ Rules:
                       "copy Arabic column names verbatim, with no dot.")
         parts = [self._lite_section("RULES", rules)]
         if sub:
-            parts.append(self._lite_section("COLUMN NAMES", self._lite_names_text(sub)))
+            parts.append(self._lite_section("SCHEMA", self._lite_schema_text(sub)))
         parts += [
             self._lite_section("QUESTION", question),
             self._lite_section("FAILED SQL", failed_sql),
