@@ -182,7 +182,7 @@ from ai.base_engine               import BaseEngine
 from ai.gemini                    import GeminiEngine
 from ai.ollama                    import OllamaEngine
 from ai.openai_compatible_engine  import OpenAICompatibleEngine, get_registry_entry
-from ai.prompt_builder            import PromptBuilder
+from ai.merged_prompt_builder import MergedPromptBuilder as PromptBuilder
 from ai.lite_context              import select_schema, filter_relations, ground_values
 from core.project_db              import ProjectDB
 from core.query_engine            import QueryEngine, _STRING_LITERAL_SPLIT

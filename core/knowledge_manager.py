@@ -1113,7 +1113,7 @@ def _lite_plan_prompt(km, ai, schema: dict, relations: list) -> tuple:
     تجاوز الميزانية: يُقلَّص سياق المعرفة ثم تُقصّ الأعمدة (12 ← 8 ← 6 لكل جدول).
     يرجع (prompt, builder) — builder lite يُستخدم أيضاً لإعادة محاولة SQL فاشل.
     """
-    from ai.prompt_builder import PromptBuilder
+    from ai.merged_prompt_builder import MergedPromptBuilder as PromptBuilder
     from ai.lite_context import select_schema, filter_relations
 
     knowledge_profile = {"semantic": km.get_semantic(), "profile": km.get_profile()}
@@ -1168,7 +1168,8 @@ def _layer_c(db, km, ai, start: float) -> dict:
 
     if lite:
         max_queries = OLLAMA_INSIGHT_QUERIES
-        prompt, builder = _lite_plan_prompt(km, ai, schema, relations)
+        from ai.merged_prompt_builder import build_insight_plan_prompt
+        prompt, builder = build_insight_plan_prompt(km, ai, schema, relations)
     else:
         max_queries = KNOWLEDGE_INSIGHT_QUERIES
         builder = PromptBuilder(schema=schema, relations=relations, ai_rules=None)

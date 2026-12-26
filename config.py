@@ -391,3 +391,4 @@ KNOWLEDGE_MAX_CORRELATIONS = 8                # أقصى أزواج ارتباط
 # الافتراضي 2048 لأن نماذج "التفكير" (Gemini 2.5) تستهلك جزءاً من السقف
 # قبل كتابة الرد فيُقطع بلا خطأ ظاهر.
 AI_ANSWER_MAX_OUTPUT_TOKENS = 8192
+OLLAMA_KNOWLEDGE_MAX_CHARS = 9000
