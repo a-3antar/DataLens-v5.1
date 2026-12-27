@@ -156,7 +156,7 @@ _rag_context(question, schema, dashboard_id) يسترجع أوصاف أعمدة 
     (لمرحلتي sql/plan فقط).
 حدود صارمة: RAG يدخل prompts مرحلتي SQL والخطة فقط — لا الإجابة ولا السرد ولا الملخص
 (استدعاءات _knowledge_context بوضع "answer" لا تمرّر rag أبداً) — فكل رقم في أي إجابة يأتي
-من DuckDB. و_rag_context ترجع {} عند الإيقاف (RAG_ENABLED=False أو التجاوز المؤقت) أو عند
+من DuckDB. و_rag_context ترجع {} عند الإيقاف (المفتاح العام RAG_ENABLED أو التجاوز المؤقت، أو إعداد المشروع use_rag) أو عند
 أي خلل (يُسجَّل) فيبقى المسار القديم بالضبط.
 الالتقاط: _capture_example(...) بعد نجاح استعلام بنتيجة غير فارغة (ask؛ والاستعلام الأول
 من answer_question لأنه الذي يجيب السؤال مباشرة) يُرسَل إلى خيط خلفية مستقل (executor بعامل
@@ -443,10 +443,13 @@ class AIManager:
 
     @trace_calls
     def _rag_on(self) -> bool:
-        """هل RAG مفعَّل الآن؟ الاستيراد كسول وأي خلل = معطَّل (لا يتأثر أي مسار عند غياب الوحدة)."""
+        """
+        هل RAG مفعَّل لهذا المشروع؟ يلزم المفتاح العام (rag_index.is_enabled) وإعداد
+        المشروع use_rag معاً. الاستيراد كسول وأي خلل = معطَّل.
+        """
         try:
             from core import rag_index
-            return bool(rag_index.is_enabled())
+            return bool(rag_index.is_enabled() and self.db.get_settings().get("use_rag", False))
         except Exception as e:
             logger.debug("rag unavailable: %s", e)
             return False
@@ -473,7 +476,7 @@ class AIManager:
         self.last_rag_trace = None
         try:
             from core import rag_index
-            if not rag_index.is_enabled():
+            if not self._rag_on():
                 return {}
             hits = rag_index.retrieve(
                 self.db.db_path, question, ("column", "example"), schema=schema,

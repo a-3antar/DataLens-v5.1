@@ -185,3 +185,4 @@ core/mail_param.py
 data/secret.key
 apply_patch.py
 /tests
+*.bak

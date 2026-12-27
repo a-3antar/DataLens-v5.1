@@ -28,7 +28,7 @@ project.db). تعمل في مهمة الخلفية نفسها بعد الطبق�
 وcontextvars منقول بـ copy_context، وشريط التقدم نفسه) لأنها تستهلك أوصاف الطبقة ب.
   - لا تُضاف إلى ALL_LAYERS عمداً: كل مستدعٍ حالي (مثل الواجهة) يمرّر ALL_LAYERS
     افتراضياً، وإدراجها يغيّر ما يعرضه من طبقات. بدلاً من ذلك تُضيفها
-    request_refresh تلقائياً حين يكون RAG مفعَّلاً (rag_index.is_enabled()) وتُطلب أي
+    request_refresh تلقائياً حين يكون RAG مفعَّلاً (المفتاح العام وإعداد المشروع use_rag معاً) وتُطلب أي
     من الطبقات الثلاث؛ وعند الإيقاف يُحذف LAYER_RAG من الطلب بصمت فلا يتغير أي سلوك.
   - لا تُخزَّن في knowledge_jobs.layers (يُقصى LAYER_RAG عند الكتابة) كي لا تواجه
     الواجهة اسم طبقة لا تعرفه.
@@ -1224,14 +1224,15 @@ def _write_insights_lite(ai, results: dict, start: float) -> dict:
 # ══════════════════════════════════════════════════════════════
 
 @trace_calls
-def _rag_enabled() -> bool:
+def _rag_enabled(db) -> bool:
     """
-    هل RAG مفعَّل الآن؟ (core.rag_index.is_enabled: التجاوز المؤقت ثم config.RAG_ENABLED).
+    هل RAG مفعَّل لهذا المشروع؟ يلزم core.rag_index.is_enabled (التجاوز المؤقت ثم
+    config.RAG_ENABLED) وإعداد المشروع use_rag معاً.
     الاستيراد كسول وأي خلل يعني "معطَّل" — فلا يتأثر أي مسار عند غياب الوحدة.
     """
     try:
         from core import rag_index
-        return bool(rag_index.is_enabled())
+        return bool(rag_index.is_enabled() and db.get_settings().get("use_rag", False))
     except Exception as e:
         logger.debug("rag unavailable: %s", e)
         return False
@@ -1715,7 +1716,7 @@ def request_refresh(db, ai, layers=ALL_LAYERS, force: bool = False, tables=None,
     بصمت عند إيقافه — فلا يتغير أي سلوك سابق (راجع توثيق الوحدة).
     """
     layers = {l for l in layers if l in ALL_LAYERS or l == LAYER_RAG}
-    rag_on = _rag_enabled()
+    rag_on = _rag_enabled(db)
     if rag_on and layers & set(ALL_LAYERS):
         layers.add(LAYER_RAG)
     if not rag_on:
@@ -1859,7 +1860,7 @@ def _execute(req: dict) -> dict:
     want_a, want_b = LAYER_PROFILE in layers, LAYER_SEMANTIC in layers and ai is not None
     want_c = LAYER_INSIGHT in layers and ai is not None and send_values
     # 🆕 لا تحتاج طبقة RAG إلى AI (المضمِّن محلي)؛ وتُتحقق حالة التفعيل ثانيةً وقت التنفيذ
-    want_rag = LAYER_RAG in layers and _rag_enabled()
+    want_rag = LAYER_RAG in layers and _rag_enabled(db)
     if LAYER_INSIGHT in layers and ai is not None and not send_values:
         errors.append("الطبقة ج معطّلة: إعداد إرسال القيم للـ AI مُوقَف")
     start = time.monotonic()

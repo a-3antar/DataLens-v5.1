@@ -21,7 +21,18 @@ config.AI_ENGINES (حالياً "groq" و"openrouter") يُبنى تلقائيا
 ai.engine_registry + OpenAICompatibleEngine — لا حاجة لأي كود إضافي
 هنا عند إضافة محرك جديد للسجل مستقبلاً.
 
-🆕 الثيم المخصص (custom):
+الذاكرة المعرفية للمشروع:
+----------------------------
+قسم في تبويب "⚙️ عام"، وكل مفاتيحه تُحفظ لكل مشروع على حدة:
+  - use_knowledge: إضافة ملخص معرفة المشروع إلى الـ prompts.
+  - knowledge_auto_refresh: تحديث الطبقتين ب وج بعد رفع الملفات.
+  - knowledge_send_values_to_ai: السماح بإرسال قيم فعلية للمحرك.
+  - use_rag: البحث الدلالي (RAG) عن الأعمدة وأمثلة SQL المشابهة.
+    متوقف افتراضياً. config.RAG_ENABLED هو المفتاح العام على مستوى
+    التطبيق: حين يكون False يظهر مفتاح المشروع معطَّلاً ولا يُكتب،
+    فتبقى القيمة المحفوظة سابقاً كما هي.
+
+الثيم المخصص (custom):
 ----------------------------
 بالإضافة إلى الثيمات الجاهزة، يمكن للمستخدم اختيار "🎨 مخصص" وتحديد
 الألوان الخمسة بحرّية كاملة عبر color_picker (أساسي، تمييز، خلفية،
@@ -29,7 +40,7 @@ ai.engine_registry + OpenAICompatibleEngine — لا حاجة لأي كود إض
 وتُستخدم تلقائياً في كل صفحات المشروع (الجداول، الرسوم البيانية،
 عناصر الإدخال، Story Telling...) بمجرد اختيار "مخصص" كثيم نشط.
 
-🆕 بذر الألوان تلقائياً من آخر ثيم نشط:
+بذر الألوان تلقائياً من آخر ثيم نشط:
 --------------------------------------------
 عند فتح تبويب "🎨 مخصص" لأول مرة (أو عند التبديل إليه من ثيم جاهز لم
 يُخصَّص بعد)، تُملأ منتقيات الألوان تلقائياً بنفس ألوان الثيم الذي
@@ -37,13 +48,13 @@ ai.engine_registry + OpenAICompatibleEngine — لا حاجة لأي كود إض
 غير ذات صلة — بحيث يبدأ المستخدم من مظهر مألوف ويُعدّل عليه بدل
 البدء من الصفر. راجع _seed_custom_color_pickers أدناه للتفاصيل.
 
-🆕 تبويب "🔊 الصوت":
+تبويب "🔊 الصوت":
 ----------------------
 إعدادات على مستوى المستخدم (users.db) لا المشروع: تفعيل الصوت، اللغة،
 اللهجة، نوع الصوت، السرعة، مزودا STT/TTS ومفاتيحهما، وزر تجربة.
 المفاتيح المحفوظة لا تُعرض في الحقول أبداً.
 
-🆕 تبويب "🗑️ الحساب":
+تبويب "🗑️ الحساب":
 -----------------------
 تبويب مستقل تماماً عن إعدادات المشروع (لا علاقة له بـ project.db)
 — يتعامل مباشرة مع core.auth.AuthManager على مستوى المستخدم نفسه:
@@ -66,7 +77,7 @@ from ui.common import (
 from ai.ai_manager import get_engine
 from ai import speech_manager as speech
 from core.auth import AuthManager
-from config import AI_ENGINES, THEMES, COMMON_TIMEZONES, DEFAULT_SETTINGS
+from config import AI_ENGINES, THEMES, COMMON_TIMEZONES, DEFAULT_SETTINGS, RAG_ENABLED
 
 
 @trace_calls
@@ -174,7 +185,7 @@ def show_settings():
         max_tries = st.number_input("عدد المحاولات عند الخطأ", 1, 10, int(settings.get("max_tries", 3)))
         timeout = st.number_input("مهلة الاتصال لتوليد SQL (ثانية)", 5, 300, int(settings.get("timeout", 30)))
 
-        # 🆕 مهلة منفصلة لمرحلة السرد — مستقلة تماماً عن مهلة SQL أعلاه.
+        # مهلة منفصلة لمرحلة السرد — مستقلة تماماً عن مهلة SQL أعلاه.
         # الافتراضي أقل عمداً حتى يفشل الاستدعاء الأول بسرعة ويُعاد
         # المحاولة، بدل انتظار طويل قبل الفشل ثم النجاح في المحاولة
         # الثانية (وهو ما كان يجعل Story Telling يبدو معطّلاً عملياً).
@@ -228,6 +239,17 @@ def show_settings():
             "السماح بإرسال قيم فعلية من بياناتك للذكاء الاصطناعي",
             value=bool(settings.get("knowledge_send_values_to_ai", True)),
         )
+        # مفتاح المشروع لا يعمل إلا مع المفتاح العام في config، فيُعطَّل بدونه
+        use_rag = st.toggle(
+            "تفعيل البحث الدلالي (RAG)",
+            value=bool(RAG_ENABLED and settings.get("use_rag", False)),
+            disabled=not RAG_ENABLED,
+            help="يربط كلمات السؤال بالأعمدة المقصودة حتى لو اختلف اللفظ أو اللغة، ويستفيد من "
+                 "استعلامات ناجحة مشابهة. يعمل على كتابة SQL فقط؛ الأرقام تأتي من بياناتك. "
+                 "يحتاج مكتبة sentence-transformers أو نموذج تضمين في Ollama.",
+        )
+        if not RAG_ENABLED:
+            st.caption("البحث الدلالي متوقف على مستوى التطبيق (RAG_ENABLED = False في config.py).")
         st.warning(
             "🔒 خصوصية: عند التفعيل تُرسَل للمحرك الخارجي عيّنات صفوف وقيم فئوية وأكثر القيم تكراراً ولقطات "
             "من نتائج الاستعلامات لبناء الذاكرة. عند الإيقاف تُرسَل أسماء الأعمدة والإحصاءات فقط، وتُعطَّل "
@@ -243,7 +265,7 @@ def show_settings():
         )
 
         if st.button("💾 حفظ الإعدادات العامة"):
-            db.save_settings({
+            general = {
                 "auto_run": auto_run,
                 "max_tries": max_tries,
                 "timeout": timeout,
@@ -255,7 +277,11 @@ def show_settings():
                 "use_knowledge": use_knowledge,
                 "knowledge_auto_refresh": knowledge_auto_refresh,
                 "knowledge_send_values_to_ai": knowledge_send_values,
-            })
+            }
+            # المفتاح المعطَّل لا يُكتب حتى لا يمحو اختيار المشروع المحفوظ
+            if RAG_ENABLED:
+                general["use_rag"] = use_rag
+            db.save_settings(general)
             st.success("تم الحفظ")
 
     with tab_theme:
@@ -269,7 +295,7 @@ def show_settings():
 
 
 # ──────────────────────────────────────────────────────────────
-#  🆕 تبويب الصوت — على مستوى المستخدم (users.db)
+#  تبويب الصوت — على مستوى المستخدم (users.db)
 # ──────────────────────────────────────────────────────────────
 
 @trace_calls
@@ -373,7 +399,7 @@ def _render_voice_tab(auth: AuthManager, user_id: str):
 
 
 # ──────────────────────────────────────────────────────────────
-#  🆕 تبويب الحساب — أربعة أقسام: كلمة المرور / البريد الإلكتروني /
+#  تبويب الحساب — أربعة أقسام: كلمة المرور / البريد الإلكتروني /
 #  بيانات المستخدم / حذف الحساب. لا يلمس project.db إطلاقاً — يتعامل
 #  مباشرة مع core.auth.AuthManager على مستوى الحساب نفسه.
 # ──────────────────────────────────────────────────────────────
@@ -613,7 +639,7 @@ def _render_preset_theme_preview(db, theme_key: str):
 @trace_calls
 def _seed_custom_color_pickers(settings: dict) -> None:
     """
-    🆕 بذر منتقيات الألوان الخمسة تلقائياً بألوان الثيم الذي كان نشطاً
+    بذر منتقيات الألوان الخمسة تلقائياً بألوان الثيم الذي كان نشطاً
     قبل التبديل إلى "مخصص" — بدل تركها بقيم افتراضية غير ذات صلة.
 
     القاعدة:
@@ -660,7 +686,7 @@ def _render_custom_theme_editor(db, settings: dict):
         "(Story Telling) في كل صفحات المشروع بمجرد الحفظ."
     )
 
-    # 🆕 بذر تلقائي من آخر ثيم نشط (أو من الثيم المخصص المحفوظ سابقاً)
+    # بذر تلقائي من آخر ثيم نشط (أو من الثيم المخصص المحفوظ سابقاً)
     _seed_custom_color_pickers(settings)
 
     cols = st.columns(5)

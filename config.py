@@ -60,7 +60,8 @@ prompt والمخرجات وعدد الجداول/الأعمدة/الصفوف/ا
 اللغة بين السؤال وأسماء الأعمدة، ويقدّم أمثلة SQL ناجحة مشابهة. RAG
 للسياق والفهم فقط: كل رقم في الإجابة يأتي من DuckDB، وكل عمود/قيمة تُسترجَع
 يُتحقق من وجودها فعلاً قبل دخول الـ prompt (راجع core/rag_index.py).
-  - RAG_ENABLED=False افتراضياً: يعيد السلوك السابق بالضبط بلا أي فرق.
+  - RAG_ENABLED مفتاح عام للتطبيق، ومعه إعداد المشروع use_rag (متوقف
+    افتراضياً). توقُّف أيٍّ منهما يعيد مسار البحث اللفظي وحده.
     تقرأه وحدة rag_index وقت الاستدعاء (لا عند الاستيراد) ليعمل التجاوز
     المؤقت الذي تستعمله أداة القياس core/rag_eval.py.
   - الفهرس يُخزَّن في ملف منفصل (RAG_DB_FILENAME) داخل مجلد المشروع وليس
@@ -140,6 +141,7 @@ DEFAULT_SETTINGS = {
     "use_knowledge": True,
     "knowledge_auto_refresh": True,
     "knowledge_send_values_to_ai": True,
+    "use_rag": False,
     "custom_theme_colors": {
         "primary": "#1E3A5F",
         "accent" : "#2563EB",
@@ -297,9 +299,9 @@ QUERY_PRECORRECT_COLUMNS = True
 QUERY_PRECORRECT_MIN_RATIO = 0.85
 
 # ─── طبقة RAG الدلالية (core/rag_index.py) ─────────────────
-# المفتاح العام: False = السلوك السابق بالضبط بلا أي فرق (كل مسارات RAG
-# محروسة به، وأي فشل داخل RAG يُسجَّل ويرجع للمسار القديم بلا كسر).
-RAG_ENABLED = False
+# المفتاح العام: False = إيقاف RAG لكل المشاريع. True = يقرّر كل مشروع عبر
+# إعداد use_rag. أي فشل داخل RAG يُسجَّل ويرجع للمسار اللفظي بلا كسر.
+RAG_ENABLED = True
 
 # نموذج التضمين. الصيغة "<backend>:<name>": "st:" = sentence-transformers
 # محلي على CPU (الافتراضي؛ لا يزاحم نموذج SQL على ذاكرة كرت الشاشة)،
