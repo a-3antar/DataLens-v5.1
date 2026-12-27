@@ -35,11 +35,23 @@ exact → normalized (حالة أحرف/مسافات/إملاء عربي) → tr
 partial (تطابق جزئي على مستوى الكلمات). كل مرشح هو بالضرورة قيمة موجودة
 فعلاً في العمود، فلا قيمة مخترعة.
 
+🆕 مطابقة محلية بلا AI
+-----------------------
+translit: مقارنة الحروف الساكنة لكل كلمة بين العربي واللاتيني (ايديال ↔ Ideal).
+  تُطبَّق تلقائياً فقط حين يكون المرشح وحيداً.
+word: كلمة مشتركة فقط (حنفية جامع ← حنفية غسالة). اقتراح للمستخدم ولا يُطبَّق تلقائياً.
+
+🆕 فحص الشروط مجتمعة
+---------------------
+لو كانت القيم موجودة (أو لها مرشحون) لكنها لا تجتمع في أي صف، يُضاف عنصر
+اختيار بمستوى related (مثال: الحنفية عند ROVA وليست عند ROXY). لا يُطبَّق
+تلقائياً أبداً. يقتصر على استعلام بسيط: جدول واحد، SELECT واحد، بلا OR/NOT.
+
 تحديد الشرط المسبِّب للصفر
 ----------------------------
 لكل شرط نصي مؤهَّل يُفحص وجود أي تطابق له وحده في جدوله. الشرط الذي لا
 يطابق أي صف وحده هو المسبِّب. لو كانت كل الشروط تطابق منفردة فالمشكلة
-في تركيبها لا في قيمة، فلا اقتراحات (status = not_applicable).
+في تركيبها لا في قيمة (راجع "فحص الشروط مجتمعة" أعلاه).
 
 سياسة القرار
 --------------
@@ -87,6 +99,9 @@ LEVEL_LABELS = {
     "translation": "تطابق لغوي",
     "fuzzy"      : "تشابه إملائي",
     "partial"    : "تطابق جزئي",
+    "translit"   : "نطق مطابق (عربي/لاتيني)",
+    "word"       : "كلمة مشتركة",
+    "related"    : "موجود مع باقي الشروط",
 }
 
 _LEVEL_REASONS = {
@@ -94,10 +109,13 @@ _LEVEL_REASONS = {
     "normalized" : "اختلاف في حالة الأحرف أو المسافات أو الشكل فقط",
     "fuzzy"      : "تشابه إملائي",
     "partial"    : "يحتوي على نفس الكلمات أو جزء منها",
+    "translit"   : "نفس النطق بحروف لغة أخرى",
+    "word"       : "يشترك في كلمة واحدة على الأقل",
+    "related"    : "هذه القيمة هي التي تجتمع مع باقي شروط السؤال",
 }
 
 # مستويات تُعتبر "قوية" عند تقرير التصحيح التلقائي
-_STRONG_LEVELS = ("exact", "normalized", "translation", "fuzzy")
+_STRONG_LEVELS = ("exact", "normalized", "translation", "fuzzy", "translit")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -130,6 +148,69 @@ def normalize_text(value, keep_spaces: bool = False) -> str:
             tok = tok[2:]
         tokens.append(tok)
     return " ".join(tokens) if keep_spaces else "".join(tokens)
+
+
+# ══════════════════════════════════════════════════════════════
+#  🆕 المطابقة الصوتية عربي ↔ لاتيني (هيكل الحروف الساكنة)
+# ══════════════════════════════════════════════════════════════
+
+_ARABIC_RE = re.compile(r"[\u0621-\u064A]")
+_LATIN_RE = re.compile(r"[a-z]", re.IGNORECASE)
+# الحروف غير المذكورة (ا و ي ى ع ء ة) تُحذف كحروف علة
+_AR_SOUND = dict(zip("بپتثجحخدذرزسشصضطظغفڤقكلمنه",
+                     "bbttghkdsrssSsdtsgffkklmnh"))
+_AR_VOWEL_START = "اأإآوىيع"
+_LAT_SOUND = str.maketrans({"p": "b", "v": "f", "q": "k", "j": "g", "z": "s"})
+
+
+@trace_calls
+def _skeleton(word: str) -> str:
+    """هيكل صوتي لكلمة واحدة؛ "@" في أوله لو تبدأ بحرف علة."""
+    if _ARABIC_RE.search(word):
+        head = "@" if word[0] in _AR_VOWEL_START else ""
+        body = "".join(_AR_SOUND.get(ch, "") for ch in word)
+    else:
+        w = word.casefold()
+        head = "@" if w[:1] in ("a", "e", "i", "o", "u", "y", "w") else ""
+        w = w.replace("sh", "S").replace("ch", "S").replace("ph", "f").replace("th", "t")
+        w = w.replace("ck", "k").replace("x", "ks")
+        w = re.sub(r"c(?=[eiy])", "s", w).replace("c", "k")
+        body = re.sub(r"[^bdfghklmnrstSpvqjz]", "", w).translate(_LAT_SOUND)
+    return head + re.sub(r"(.)\1+", r"\1", body)
+
+
+@trace_calls
+def _translit_score(value: str, wanted: str) -> Optional[float]:
+    """
+    0.96: كل كلمات الطرفين متطابقة نطقاً. 0.80: كل كلمات المطلوب موجودة في
+    القيمة (ايديال ↔ IDEAL STD.). None: غير ذلك أو الطرفان بنفس الحروف.
+    """
+    def script(t):
+        return (bool(_ARABIC_RE.search(t)), bool(_LATIN_RE.search(t)))
+
+    if {script(value), script(wanted)} != {(True, False), (False, True)}:
+        return None
+
+    def words(t):
+        return [w for w in _PUNCT_RE.sub(" ", t).split() if w]
+
+    def forms(w):
+        out = {_skeleton(w)}
+        if len(w) >= 4 and w.startswith("ال"):
+            out.add(_skeleton(w[2:]))
+        return {f for f in out if len(f) >= 2}
+
+    left = [forms(w) for w in words(value)]
+    wanted_words = words(wanted)
+    if not wanted_words:
+        return None
+    for w in wanted_words:
+        keys = forms(w)
+        hit = next((i for i, f in enumerate(left) if f & keys), None)
+        if hit is None:
+            return None
+        left.pop(hit)
+    return 0.96 if not left else 0.80
 
 
 # ══════════════════════════════════════════════════════════════
@@ -489,6 +570,17 @@ def _score_value(value: str, wanted: str, variants: list):
                 reason += f" (مع «{raw}»)"
             offer(0.55 + 0.3 * share, "partial", reason)
 
+    # 🆕 مطابقة صوتية عربي ↔ لاتيني (بلا AI)
+    sound = _translit_score(value, wanted)
+    if sound is not None:
+        offer(sound, "translit", _LEVEL_REASONS["translit"])
+
+    # 🆕 كلمة مشتركة: اقتراح فقط (درجة أقل من عتبة أي تصحيح تلقائي)
+    w_words = {t for t in normalize_text(wanted, keep_spaces=True).split()}
+    common = {t for t in w_words & v_tokens if len(t) >= 3}
+    if best is None and common:
+        offer(0.55 + 0.14 * len(common) / len(w_words), "word", _LEVEL_REASONS["word"])
+
     if best is None or best[0] < RESOLVER_MIN_SCORE:
         return None
     return best
@@ -499,8 +591,11 @@ def _decide_auto(cands: list) -> Optional[dict]:
     """
     متى يصح التصحيح التلقائي؟ (1) مرشح وحيد بثقة عالية، أو (2) تطابق
     تطبيعي/تام لا ينافسه أي مرشح آخر قوي (الجزئي وحده لا ينافس).
+    🆕 (3) مرشح صوتي (translit) وحيد ولو كانت درجته أقل من الحد.
     غير ذلك: لا اختيار تلقائي.
     """
+    if len(cands) == 1 and cands[0]["level"] == "translit":
+        return cands[0]
     if not cands or cands[0]["score"] < RESOLVER_AUTO_SCORE:
         return None
     top = cands[0]
@@ -689,6 +784,7 @@ class ValueResolver:
             return empty
 
         items = []
+        checked = []   # 🆕 (table, col, distinct, pred, item_or_None) لفحص الشروط مجتمعة
         for pred in preds:
             if len(items) >= RESOLVER_MAX_ITEMS:
                 break
@@ -702,17 +798,16 @@ class ValueResolver:
             distinct = self._distinct(table, col, series)
             values = [tok.value for tok in pred["literals"]]
             if self._predicate_matches(distinct, pred["op"], values):
+                checked.append((table, col, distinct, pred, None))
                 continue                      # هذا الشرط ليس سبب الصفر
 
             for tok in pred["literals"]:
                 item = self._build_item(len(items), pred, tok, table, col, distinct)
                 if item is not None:
                     items.append(item)
+                    checked.append((table, col, distinct, pred, item))
                 if len(items) >= RESOLVER_MAX_ITEMS:
                     break
-
-        if not items:
-            return empty
 
         self._enrich_with_variants(items)
 
@@ -729,6 +824,12 @@ class ValueResolver:
             it["auto"] = chosen is not None
             it["chosen"] = chosen["value"] if chosen else None
 
+        conflict = self._check_together(tokens, order, preds, checked, items)
+        if conflict:
+            return {"status": "needs_choice", "items": items, "fixes": [], "message": conflict}
+        if not items:
+            return empty
+
         if all(it["auto"] for it in items):
             applied = self.apply_choices(sql, items, {})
             if applied["ok"]:
@@ -736,6 +837,108 @@ class ValueResolver:
                         "fixes": applied["fixes"]}
             logger.warning("value_resolver: auto apply failed: %s", applied["error"])
         return {"status": "needs_choice", "items": items, "fixes": []}
+
+    # ── 🆕 هل تجتمع الشروط في صف واحد؟ ──
+
+    @trace_calls
+    def _check_together(self, tokens: list, order: list, preds: list,
+                        checked: list, items: list) -> str:
+        """
+        لو لا يوجد صف يحقق كل الشروط معاً: يضيف إلى items عنصر اختيار
+        للقيمة التي يجب تغييرها ويرجع رسالة توضيحية، وإلا يرجع "".
+        يعدّل items (ويحصر مرشحي العناصر في المنسجم مع باقي الشروط).
+        """
+        if len(order) != 1 or len(checked) < 2 or len(checked) != len(preds):
+            return ""
+        if sum(1 for t in tokens if t.is_kw("select")) != 1 \
+                or any(t.is_kw("or", "not") for t in tokens):
+            return ""
+        if any(p["op"] == "IN" for _, _, _, p, _ in checked):
+            return ""
+        df = self._frame(checked[0][0])
+
+        masks = []
+        for _, col, distinct, pred, item in checked:
+            if item is not None:
+                values = [c["value"] for c in item["candidates"]]
+                if item.get("chosen"):
+                    values = [item["chosen"]]
+            else:
+                text = pred["literals"][0].value
+                if pred["op"] == "=":
+                    values = [text]
+                else:
+                    rx = _like_regex(text, ignore_case=(pred["op"] == "ILIKE"))
+                    values = [v for v in distinct if rx.fullmatch(v)]
+            if not values:
+                return ""
+            masks.append(df[col].astype(str).isin(values) & df[col].notna())
+
+        def joint(skip=None):
+            mask = pd.Series(True, index=df.index)
+            for i, m in enumerate(masks):
+                if i != skip:
+                    mask &= m
+            return mask
+
+        together = joint()
+        if together.any():
+            # حصر مرشحي كل عنصر في القيم المنسجمة مع باقي الشروط
+            for _, col, _, _, item in checked:
+                if item is None or item.get("chosen"):
+                    continue
+                present = set(df.loc[together, col].astype(str))
+                item["candidates"] = [c for c in item["candidates"] if c["value"] in present]
+            return ""
+
+        # الشرط الذي يُقترح تغييره: مطابق أصلاً أو محسوم بثقة، والأقل بدائلَ
+        options = []
+        for i, (table, col, _, pred, item) in enumerate(checked):
+            if item is not None and not item.get("chosen"):
+                continue
+            current = item["chosen"] if item else pred["literals"][0].value
+            present = df.loc[joint(skip=i), col].dropna().astype(str)
+            values = [v for v in present.value_counts().index if v != current]
+            if values:
+                options.append((len(values), i, table, col, pred, item, current, values))
+        if not options:
+            return ""
+        _, index, table, col, pred, item, current, values = min(options, key=lambda o: (o[0], o[1]))
+        values = values[:RESOLVER_MAX_CANDIDATES - 1]
+
+        # حصر مرشحي العناصر الأخرى في المنسجم مع البدائل المقترحة
+        fits = joint(skip=index)
+        for _, other_col, _, _, other in checked:
+            if other is None or other is item or other.get("chosen"):
+                continue
+            present = set(df.loc[fits, other_col].astype(str))
+            other["candidates"] = [c for c in other["candidates"] if c["value"] in present]
+
+        # البدائل أولاً ثم "إبقاء القيمة كما هي"؛ كلها أقل من عتبة الاختيار التلقائي
+        cands = [{"value": v, "score": 0.6, "level": "related",
+                  "reason": _LEVEL_REASONS["related"]} for v in values]
+        cands.append({"value": current, "score": 0.6, "level": "exact",
+                      "reason": "إبقاء القيمة كما قصدتها"})
+
+        if item is None:
+            tok = pred["literals"][0]
+            prefix = suffix = ""
+            wanted = tok.value
+            if pred["op"] in ("LIKE", "ILIKE"):
+                parts = _split_like_pattern(tok.value)
+                if parts is None:
+                    return ""
+                prefix, wanted, suffix = parts
+                cands[-1]["value"] = wanted
+            item = {
+                "id": str(len(items)), "table": table, "column": col, "op": pred["op"],
+                "wanted": wanted, "token": tok.raw, "start": tok.start, "end": tok.end,
+                "prefix": prefix, "suffix": suffix, "truncated": False, "ai_used": False,
+            }
+            items.append(item)
+        item.update(candidates=cands, auto=False, chosen=None)
+        return (f"لا توجد بيانات تجمع «{current}» (عمود {col}) مع باقي الشروط. "
+                f"هل تقصد: {'، '.join(values)}؟")
 
     @trace_calls
     def _build_item(self, idx: int, pred: dict, tok: _Tok, table: str, col: str, distinct: list):
@@ -776,7 +979,8 @@ class ValueResolver:
             if used >= RESOLVER_MAX_AI_ITEMS:
                 break
             top = it["candidates"][0]["score"] if it["candidates"] else 0.0
-            if top >= RESOLVER_LOCAL_SUFFICIENT_SCORE:
+            sole_sound = len(it["candidates"]) == 1 and it["candidates"][0]["level"] == "translit"
+            if top >= RESOLVER_LOCAL_SUFFICIENT_SCORE or sole_sound:
                 continue
             distinct = self._uniques.get((it["table"], it["column"]), [])
             try:
