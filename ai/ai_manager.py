@@ -177,6 +177,7 @@ import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from typing import Optional
+from core.markdown_utils import fix_story_result   # مع الاستيرادات أعلى الملف
 
 from ai.base_engine               import BaseEngine
 from ai.gemini                    import GeminiEngine
@@ -1062,6 +1063,7 @@ class AIManager:
     #  السرد القصصي (Story Telling)
     # ──────────────────────────────────────────────────────────
     @trace_calls
+    @fix_story_result
     def tell_story(
         self,
         question: str,
