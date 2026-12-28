@@ -1,7 +1,7 @@
 """
 ui/projects.py
 ==============
-إنشاء / فتح / إعادة تسمية / حذف / ضغط / تصدير / استيراد المشاريع.
+صفحة المشاريع: إنشاء / فتح / إعادة تسمية / حذف / ضغط / تصدير / استيراد.
 
 عند إنشاء مشروع جديد، تُعبَّأ إعدادات محرك AI (والمفتاح) تلقائياً
 بآخر محرك+مفتاح+نموذج استخدمه المستخدم (من users.db عبر AuthManager)
@@ -9,16 +9,21 @@ ui/projects.py
 الجديد تماماً كأي إعداد آخر، ويستطيع المستخدم تغييرها أو حتى استخدام
 محرك مختلف تماماً لهذا المشروع بدون أي قيد.
 
-🆕 عرض شبكي (بطاقات) بدل الصفوف النصية:
+العرض الشبكي (بطاقات):
 ------------------------------------------------------------------
-كل مشروع الآن بطاقة (container بحدود) ضمن شبكة من 3 أعمدة بدل صف
-أفقي بأربعة أزرار متجاورة. الفعل الرئيسي ("فتح") زر primary بارز
-داخل البطاقة، وبقية الإجراءات (ضغط / تصدير / إعادة تسمية / حذف)
-مجمّعة داخل قائمة "⁝" منسدلة واحدة (st.popover) — نفس فلسفة تقليل
-الأزرار المتنافسة بصرياً المتّبعة في نظام التصميم الموحّد (راجع
-ui/common.py).
+كل مشروع بطاقة (container بحدود) ضمن شبكة من 3 أعمدة. الفعل الرئيسي
+(فتح المشروع) يتم بالضغط على صورة المشروع نفسها لأنها أكبر مساحة في
+البطاقة وأول ما تقع عليه العين، وبقية الإجراءات (صورة / ضغط / تصدير /
+إعادة تسمية / حذف) مجمّعة داخل قائمة "⁝" منسدلة بجوار اسم المشروع —
+نفس فلسفة تقليل الأزرار المتنافسة بصرياً المتّبعة في نظام التصميم
+الموحّد (راجع ui/common.py).
 
-🆕 الانتقال التلقائي بعد فتح/إنشاء مشروع:
+Streamlit لا يسمح بوضع صورة داخل st.button، لذلك نرسم الصورة أولاً ثم
+نمدّ فوقها زراً شفافاً بنفس أبعادها عبر CSS يستهدف مفاتيح العناصر
+(راجع _COVER_CSS). الزر يظل زر Streamlit حقيقياً: يعمل بالماوس
+ولوحة المفاتيح دون إعادة تحميل الصفحة أو فقدان الجلسة.
+
+الانتقال التلقائي بعد فتح/إنشاء مشروع:
 ------------------------------------------------------------------
 بدل البقاء في صفحة المشاريع بعد فتح مشروع أو إنشائه، نضبط
 st.session_state["_jump_to_page"] (تُقرأ من main.py عبر _JUMP_TARGETS)
@@ -31,7 +36,7 @@ st.session_state["_jump_to_page"] (تُقرأ من main.py عبر _JUMP_TARGETS)
     بيانات). لو تغيّر هذا التفضيل مستقبلاً يكفي تبديل القيمة أدناه
     إلى "dashboards".
 
-🆕 ضغط المشاريع وتقليل حجمها:
+ضغط المشاريع وتقليل حجمها:
 ------------------------------------------------------------------
 - "🧹 ضغط المشروع": يستدعي ProjectManager.compact (VACUUM) لإرجاع
   المساحة الفارغة التي يتركها SQLite داخل project.db بعد كل تنظيف
@@ -41,7 +46,7 @@ st.session_state["_jump_to_page"] (تُقرأ من main.py عبر _JUMP_TARGETS)
   بكثير من التصدير العادي.
 - الاستيراد يقبل .db أو .db.gz (الناتج عن التصدير المضغوط).
 
-🆕 صورة المشروع وتاريخ آخر تحديث:
+صورة المشروع وتاريخ آخر تحديث:
 ------------------------------------------------------------------
 - كل بطاقة تعرض صورة المشروع (أو أيقونة بديلة)، وتُدار من قائمة "⁝".
 - التاريخ هو آخر تغيير تم من خلال البرنامج (مخزَّن داخل project.db)،
@@ -70,6 +75,47 @@ from core.auth import AuthManager
 
 _CARDS_PER_ROW = 3
 _IMAGE_HEIGHT_PX = 150
+
+# غلاف البطاقة = الصورة + زر شفاف ممدود فوقها. الاستهداف ببادئة المفتاح
+# (st-key-...) حتى لا يتأثر أي زر آخر في التطبيق. نُخفي الزر بالشفافية
+# لا بـ display:none كي يظل قابلاً للضغط، ونُظهر إطاراً عند المرور أو
+# التركيز بلوحة المفاتيح حتى يعرف المستخدم أن الصورة قابلة للضغط.
+_COVER_CSS = """
+<style>
+[class*="st-key-project_cover_"] {
+    position: relative;
+    border-radius: 8px;
+    outline: 2px solid transparent;
+    transition: outline-color .15s, background-color .15s;
+}
+[class*="st-key-project_cover_"]:hover,
+[class*="st-key-project_cover_"]:has(button:focus-visible) {
+    outline-color: rgba(128, 128, 128, .65);
+    background-color: rgba(128, 128, 128, .10);
+}
+[class*="st-key-project_cover_"] [data-testid="stMarkdownContainer"] {
+    margin-bottom: 0;
+}
+/* كل أغلفة الزر الداخلية (ومنها span الخاص بـ help) يجب أن تأخذ
+   الارتفاع الكامل، وإلا بقي الزر بارتفاعه الافتراضي أعلى الصورة فقط. */
+[class*="st-key-project_open_"] {
+    position: absolute !important;
+    inset: 0 !important;
+    z-index: 2;
+    opacity: 0;
+    margin: 0 !important;
+}
+[class*="st-key-project_open_"],
+[class*="st-key-project_open_"] div,
+[class*="st-key-project_open_"] span,
+[class*="st-key-project_open_"] button {
+    width: 100% !important;
+    height: 100% !important;
+    max-width: none !important;
+    cursor: pointer;
+}
+</style>
+"""
 
 
 @trace_calls
@@ -106,6 +152,17 @@ def _render_project_image(image: bytes | None) -> None:
 
 
 @trace_calls
+def _open_project(p: dict) -> None:
+    """يجعل المشروع هو المشروع الحالي وينقل المستخدم إلى لوحات المعلومات."""
+    st.session_state.project_id = p["project_id"]
+    st.session_state.db = ProjectDB(st.session_state.user_id, p["project_id"])
+    # مشروع موجود مسبقاً وله بيانات على الأرجح → مباشرة للوحات المعلومات.
+    st.session_state["_jump_to_page"] = "dashboards"
+    notify(f"تم فتح المشروع: {p['name']}", kind="success")
+    st.rerun()
+
+
+@trace_calls
 def show_projects():
     apply_rtl()
     require_login()
@@ -118,6 +175,7 @@ def show_projects():
     if st.session_state.get("db"):
         fallback_settings = st.session_state.db.get_settings()
     apply_theme_css(fallback_settings or {"theme": "ocean_dark"})
+    st.markdown(_COVER_CSS, unsafe_allow_html=True)
 
     st.title("📁 المشاريع")
 
@@ -155,7 +213,7 @@ def _render_create_form(pm):
     if submitted:
         r = pm.create(name)
         if r["ok"]:
-            # 🆕 تعبئة تلقائية بآخر محرك/مفتاح/نموذج AI استخدمه
+            # تعبئة تلقائية بآخر محرك/مفتاح/نموذج AI استخدمه
             # المستخدم — تُحفظ في project.db الخاص بهذا المشروع
             # الجديد فقط كنقطة انطلاق، وقابلة للتعديل فوراً من
             # صفحة الإعدادات دون أي قيد.
@@ -214,10 +272,29 @@ def _render_import_form(pm):
 
 @trace_calls
 def _render_project_card(pm, p: dict):
-    """بطاقة مشروع واحدة: اسم + إحصائيات + فتح (رئيسي) + قائمة ⁝ للإجراءات الأخرى."""
+    """
+    بطاقة مشروع واحدة: صورة قابلة للضغط (تفتح المشروع) + اسم وإحصائيات
+    + قائمة ⁝ للإجراءات الأخرى.
+    """
+    pid = p["project_id"]
     with st.container(border=True):
-        _render_project_image(p.get("image"))
-        st.markdown(f"**{html.escape(p['name'])}**", unsafe_allow_html=True)
+        with st.container(key=f"project_cover_{pid}"):
+            _render_project_image(p.get("image"))
+            # نص الزر لا يظهر (الزر شفاف) لكنه يبقى اسماً مقروءاً
+            # لقارئات الشاشة، وhelp يوضّح الفعل عند المرور بالماوس.
+            if st.button(
+                f"فتح المشروع {p['name']}", key=f"project_open_{pid}",
+                help="اضغط لفتح المشروع", width="stretch",
+            ):
+                _open_project(p)
+
+        c_info, c_menu = st.columns([4, 1])
+        with c_info:
+            st.markdown(f"**{html.escape(p['name'])}**", unsafe_allow_html=True)
+        with c_menu:
+            with action_menu(f"project_{pid}"):
+                _render_project_actions_menu(pm, p)
+
         last_updated = _format_last_modified(p)
         if last_updated:
             st.caption(last_updated)
@@ -226,20 +303,6 @@ def _render_project_card(pm, p: dict):
             f"📝 {p['reports_count']} تقارير · "
             f"💾 {p['size_mb']} MB"
         )
-
-        c_open, c_menu = st.columns([4, 1])
-        with c_open:
-            if st.button("📂 فتح", key=f"open_{p['project_id']}", type="primary", width="stretch"):
-                st.session_state.project_id = p["project_id"]
-                st.session_state.db = ProjectDB(st.session_state.user_id, p["project_id"])
-                # مشروع موجود مسبقاً وله بيانات على الأرجح → مباشرة للوحات المعلومات.
-                st.session_state["_jump_to_page"] = "dashboards"
-                notify(f"تم فتح المشروع: {p['name']}", kind="success")
-                st.rerun()
-
-        with c_menu:
-            with action_menu(f"project_{p['project_id']}"):
-                _render_project_actions_menu(pm, p)
 
 
 @trace_calls
@@ -295,7 +358,7 @@ def _render_project_actions_menu(pm, p: dict):
 
     menu_divider()
 
-    # 🆕 ضغط المشروع (VACUUM) — يعيد المساحة الفارغة داخل project.db.
+    # ضغط المشروع (VACUUM) — يعيد المساحة الفارغة داخل project.db.
     # عملية آمنة لا تغيّر أي بيانات، فلا تحتاج تأكيداً ثنائياً.
     if st.button("🧹 ضغط المشروع", key=f"compact_{pid}", width="stretch",
                  help="يُرجع المساحة الفارغة داخل ملف المشروع بعد التنظيف والحذف والتحديث"):
@@ -322,7 +385,7 @@ def _render_project_actions_menu(pm, p: dict):
             else:
                 st.error(r["error"])
 
-    # 🆕 تصدير مضغوط (.db.gz) — أصغر بكثير، ويقبله الاستيراد مباشرة.
+    # تصدير مضغوط (.db.gz) — أصغر بكثير، ويقبله الاستيراد مباشرة.
     if st.button("🗜️ تصدير مضغوط (.db.gz)", key=f"export_gz_{pid}", width="stretch"):
         with temp_export_dir() as out_dir:
             out_path = out_dir / f"{p['name']}.db.gz"
@@ -337,6 +400,7 @@ def _render_project_actions_menu(pm, p: dict):
 
     menu_divider()
 
+    # الحذف لا رجعة فيه، لذلك يتطلب ضغطتين: طلب ثم تأكيد صريح.
     confirm_key = f"confirm_delete_{pid}"
     if st.session_state.get(confirm_key):
         st.warning("هذا الإجراء لا رجعة فيه.")
