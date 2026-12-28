@@ -1,46 +1,23 @@
 """
 ui/dashboards.py
 ==================
-ملخص تحديثات لوحات المعلومات (ui/dashboards.py):
-1. هيكلة كائنات الخلايا: فصل منطق العرض والتعديل إلى `core/dashboard_cells/` وتوحيد الواجهات.
-2. تحسين واجهة المستخدم: نقل الفلاتر لقائمة مطوية أعلى الصفحة واستبدال الرسائل بإشعارات عابرة (Toast).
-3. التحديث الذكي والسريع: استخدام الذكاء الاصطناعي فقط للأسئلة الجديدة أو السرد، وتطبيق الفلاتر محلياً.
-4. التنفيذ المتوازي: تشغيل خلايا السرد بالتوازي دائماً، وبقية الخلايا مع المحرك السحابي لتسريع الأداء.
-5. الإنشاء التلقائي: إمكانية توليد اللوحات تلقائياً بالذكاء الاصطناعي بناءً على وصف حر للمستخدم.
-6. 🆕 تغيير قالب اللوحة بعد إنشائها: قائمة مطوية تسمح باختيار قالب آخر
-   لنفس اللوحة في أي وقت — بدون حذف أو تحديث أي خلية غير ظاهرة (راجع
-   core.dashboard_manager.DashboardManager.update_dashboard_template
-   للتفاصيل الكاملة عن سياسة الحفاظ على الخلايا المخفية).
-7. 🆕 توحيد الشكل مع نظام التصميم (ui/common.py):
-   - المعرض (_show_dashboard_gallery): بطاقات موحّدة الشكل لكل لوحة —
-     زر "📂 فتح" بارز (type="primary") وباقي الإجراءات (إعادة تسمية/
-     تكرار/حذف) مجمّعة في قائمة "⁝" (popover) بدل صف أزرار متساوٍ. نموذج
-     الإنشاء اليدوي أصبح تدفقاً واحداً مرقّماً (1: العنوان، 2: القالب) داخل
-     st.form واحد — فلا يوجد أي زر مستقل لكل قالب يمكن أن يُنشئ اللوحة
-     قبل تأكيد الاختيار، والإرسال الوحيد الممكن هو زر "➕ إنشاء اللوحة".
-   - حقول الفلاتر: القيم المميزة (Distinct Values) تُجلب فقط عند تغيّر
-     الجدول/العمود فعلياً (بصمة مخزَّنة في session_state)، لا في كل
-     rerun — ويبقى زر "💾 حفظ الكل" هو الإجراء البارز الوحيد في لوحة الفلاتر.
-8. 🆕 إعادة تسمية لوحة بعد إنشائها (_render_rename_dashboard_form): نموذج
-   st.form صغير (نفس نمط إعادة تسمية المشاريع في ui/projects.py) — Enter
-   في الحقل يحفظ الاسم مباشرة. يُستخدم في بطاقة المعرض وفي قائمة إجراءات
-   صفحة التفاصيل. التنفيذ الفعلي في
-   core.dashboard_manager.DashboardManager.rename_dashboard (لا يمس
-   الخلايا ولا الفلاتر ولا القالب ولا وقت "آخر تحديث").
-9. 🆕 قائمة إجراءات واحدة في صفحة تفاصيل اللوحة (_render_dashboard_actions_menu):
-   زر "⚙️ إجراءات اللوحة" (popover) يجمع: 🔄 تحديث البيانات (الفعل
-   الأساسي)، ♻️ تحديث إجباري (إعادة توليد SQL)، 📤 إرسال إلى تقرير،
-   ✏️ إعادة تسمية — بدل ثلاثة عناصر منفصلة في الصف العلوي. بما أن
-   Streamlit لا يسمح بتداخل popover داخل popover، حقول الإرسال للتقرير
-   تُرسم مباشرة داخل القائمة (_render_send_all_to_report_fields).
-10. 🆕 التحديث الإجباري (_clear_base_sql_for_visible_cells + _run_refresh):
-   التحديث العادي يعيد استخدام base_sql المحفوظ لكل خلية (بدون AI)، فلا
-   يتغيّر الـ SQL حتى لو كان خاطئاً أو قديماً. التحديث الإجباري يُفرغ
-   base_sql للخلايا المرئية فقط (ضمن نطاق القالب الحالي) ثم يستدعي نفس
-   refresh_dashboard — فتُعاد خطة الـ SQL من الصفر عبر AI وتُحفظ كأساس
-   جديد للتحديثات السريعة اللاحقة. الخلايا المخفية لا تُمس. لا حاجة
-   لتعديل DashboardManager أو project_db: القيمة الفارغة "" تُعامَل كأنها
-   "لا base_sql" في كل المسارات (execute/حفظ الأساس الجديد).
+واجهة صفحة "لوحات المعلومات" في DataLens. هذا الملف مسؤول عن العرض
+وتفاعل المستخدم فقط؛ منطق اللوحات في core/dashboard_manager.py ومنطق
+كل خلية (عرض/تحرير/تنفيذ) في core/dashboard_cells/.
+
+الصفحة لها وضعان:
+  - المعرض: إنشاء لوحة (يدوياً من قالب، أو تلقائياً بالذكاء الاصطناعي من
+    وصف حر)، وفتح اللوحات الموجودة أو إعادة تسميتها أو تكرارها أو حذفها.
+  - التفاصيل: عرض خلايا اللوحة حسب قالبها، وتحديث بياناتها، وتغيير
+    القالب، وضبط عوامل التصفية، وإرسالها إلى تقرير.
+
+سياسة تحديث البيانات:
+  - العادي: يعيد تنفيذ base_sql المحفوظ لكل خلية بدون AI، ويستخدم AI
+    فقط للخلايا الجديدة وخلايا السرد.
+  - الإجباري: يعيد توليد SQL للخلايا المرئية عبر AI.
+  - التلقائي: يعمل بعد حفظ الفلاتر أو مسحها، وبعد إنشاء لوحة بالذكاء
+    الاصطناعي، حتى لا تظهر للمستخدم نتائج لا تطابق الفلاتر الحالية أو
+    خلايا بلا بيانات.
 """
 
 
@@ -67,6 +44,7 @@ _BUSY_FRAMES = ["⏳", "⌛"]
 
 @trace_calls
 def show_dashboards():
+    """نقطة دخول الصفحة: تعرض المعرض أو تفاصيل اللوحة المفتوحة."""
     apply_rtl()
     require_login()
     db = require_project()
@@ -80,8 +58,13 @@ def show_dashboards():
         _show_dashboard_gallery(db)
 
 
+# ══════════════════════════════════════════════════════════════
+#  المعرض وإنشاء اللوحات
+# ══════════════════════════════════════════════════════════════
+
 @trace_calls
 def _show_dashboard_gallery(db):
+    """نماذج الإنشاء (اليدوي والتلقائي) ثم بطاقات اللوحات الموجودة."""
     st.title("📊 لوحات المعلومات")
 
     with st.expander("➕ إنشاء لوحة جديدة", expanded=not db.get_dashboards()):
@@ -133,14 +116,17 @@ def _show_dashboard_gallery(db):
                                 c.get("title") or None, c["question"], c.get("chart_type"),
                             )
 
-                    # 🆕 حفظ نفس الفلاتر المُختارة كـ Slicers ابتدائية على
-                    # اللوحة الجديدة — تظهر مُفعَّلة فوراً بمجرد فتحها لأول مرة.
+                    # الفلاتر المختارة تُحفظ قبل أول تحديث، فتُبنى
+                    # النتائج الأولى على البيانات المُصفّاة مباشرة.
                     dm.save_slicers(dash_id, [
                         row for row in auto_filter_rows
                         if row["table_name"] and row["column_name"] and row["selected_values"]
                     ])
 
-                    notify("تم إنشاء اللوحة بنجاح مع تطبيق الفلاتر المختارة", kind="success")
+                    notify("تم إنشاء اللوحة، وسيتم تحديث بياناتها الآن", kind="success")
+                    # الخطة تحفظ الأسئلة فقط بدون نتائج، لذلك نطلب التحديث
+                    # عند فتح صفحة التفاصيل حيث يظهر مؤشر التقدّم.
+                    _request_refresh(dash_id)
                     st.session_state.current_dashboard_id = dash_id
                     st.rerun()
 
@@ -158,16 +144,9 @@ def _show_dashboard_gallery(db):
 @trace_calls
 def _render_manual_create_flow(db) -> None:
     """
-    🆕 تدفق إنشاء لوحة يدوي واحد وواضح مرقّم بخطوتين:
-      1) عنوان اللوحة
-      2) اختيار القالب (اختيار واحد فقط عبر st.radio، مع وصف القالب
-         المختار أسفله مباشرة)
-
-    كل هذا داخل st.form واحد — فالضغط على Enter في حقل العنوان لا
-    يُنشئ اللوحة أبداً (Streamlit لا يُرسل نموذجاً بالـ Enter إلا من
-    آخر حقل نصي فيه، وحتى لو حدث ذلك فالقالب الافتراضي المختار في
-    الـ radio هو نفسه ما يظهر للمستخدم بصرياً في نفس اللحظة — لا مفاجآت
-    خفية)، والإرسال الفعلي الوحيد هو زر "➕ إنشاء اللوحة" الأساسي.
+    إنشاء لوحة فارغة يدوياً: العنوان ثم القالب داخل st.form واحد، فلا
+    يوجد زر مستقل لكل قالب يمكن أن يُنشئ اللوحة قبل تأكيد الاختيار.
+    لا يحتاج لتحديث بيانات لأن اللوحة بلا أسئلة بعد.
     """
     tmpl_keys = list(DASHBOARD_TEMPLATES.keys())
 
@@ -201,14 +180,9 @@ def _render_manual_create_flow(db) -> None:
 @trace_calls
 def _render_rename_dashboard_form(db, d: dict) -> None:
     """
-    🆕 نموذج إعادة تسمية لوحة موجودة — يُرسم داخل قوائم "⁝" (بطاقة اللوحة
-    في المعرض، وقائمة إجراءات صفحة التفاصيل). st.form واحد بحقل الاسم
-    وزر الحفظ، فالضغط على Enter في الحقل يُنفّذ الحفظ مباشرة. الاسم
-    الحالي يُعرض كقيمة ابتدائية ليسهل تعديله بدل الكتابة من الصفر.
-
-    التنفيذ الفعلي عبر DashboardManager.rename_dashboard (لا حاجة لـ
-    AI هنا، فيُمرَّر None). لا يُغيّر الخلايا ولا الفلاتر ولا وقت
-    "آخر تحديث" — راجع توثيق تلك الدالة.
+    نموذج إعادة تسمية لوحة، يُستخدم في بطاقة المعرض وفي قائمة إجراءات
+    صفحة التفاصيل. st.form حتى يحفظ الضغط على Enter الاسم مباشرة.
+    لا يمس الخلايا ولا الفلاتر ولا القالب ولا وقت "آخر تحديث".
     """
     with st.form(f"rename_dash_form_{d['id']}", border=False):
         new_title = st.text_input(
@@ -234,10 +208,8 @@ def _render_rename_dashboard_form(db, d: dict) -> None:
 @trace_calls
 def _render_dashboard_card(db, d: dict, settings: dict) -> None:
     """
-    🆕 بطاقة لوحة موحّدة الشكل (نفس نمط بطاقات المشاريع): عنوان
-    ومعلومات مختصرة + زر "📂 فتح" بارز أساسي، وباقي الإجراءات
-    (إعادة تسمية/تكرار/حذف) داخل قائمة "⁝" حتى لا تتنافس بصرياً مع
-    فتح اللوحة.
+    بطاقة لوحة في المعرض: "📂 فتح" هو الإجراء البارز، وباقي الإجراءات
+    داخل قائمة "⁝" حتى لا تتنافس معه بصرياً.
     """
     tmpl = get_template(d["template_id"])
     with st.container(border=True):
@@ -277,27 +249,55 @@ def _render_dashboard_card(db, d: dict, settings: dict) -> None:
 
 @trace_calls
 def _build_ai_manager(db):
-    """مفتاح API يُقرأ من إعدادات المشروع (project.db) كما كان دائماً."""
+    """مفتاح API يُقرأ من إعدادات المشروع (project.db)."""
     return _core_build_ai_manager(db)
 
 
 # ══════════════════════════════════════════════════════════════
-#  🆕 تحديث البيانات (عادي / إجباري)
+#  تحديث البيانات (عادي / إجباري / تلقائي)
 # ══════════════════════════════════════════════════════════════
+
+@trace_calls
+def _refresh_flag_key(dashboard_id: str) -> str:
+    """مفتاح session_state الخاص بطلب التحديث التلقائي لكل لوحة."""
+    return f"_pending_refresh_{dashboard_id}"
+
+
+@trace_calls
+def _request_refresh(dashboard_id: str) -> None:
+    """
+    طلب تحديث بيانات اللوحة في التشغيلة التالية.
+
+    لا ننفّذ التحديث مكان الزر نفسه لأن الأزرار داخل قوائم مطوية أو في
+    المعرض، فيختفي مؤشر التقدّم عن المستخدم. صفحة التفاصيل تقرأ الطلب
+    وتنفّذه أعلى الصفحة.
+    """
+    st.session_state[_refresh_flag_key(dashboard_id)] = True
+
+
+@trace_calls
+def _has_visible_questions(db, dashboard_id: str, template: dict) -> bool:
+    """
+    هل توجد خلية مرئية بسؤال؟ يمنع تشغيل تحديث تلقائي (ورسالة خطأ
+    محتملة) عند ضبط فلاتر لوحة ما زالت فارغة.
+    """
+    visible_limit = DASHBOARD_GAUGE_COUNT + template["cell_count"]
+    return any(
+        row.get("question") and row["position"] < visible_limit
+        for row in db.get_dashboard_cells(dashboard_id)
+    )
+
 
 @trace_calls
 def _clear_base_sql_for_visible_cells(db, dashboard_id: str, template: dict) -> int:
     """
-    إفراغ base_sql للخلايا المُهيَّأة والمرئية فقط (position ضمن نطاق
-    القالب الحالي: صف المؤشرات الثابت + cell_count القالب) — لإجبار
-    refresh_dashboard على إعادة توليد SQL عبر AI.
+    إفراغ base_sql للخلايا المُهيَّأة والمرئية فقط (صف المؤشرات +
+    cell_count القالب) لإجبار refresh_dashboard على إعادة توليد SQL.
 
-    - القيمة الفارغة "" تُعامَل كـ "لا base_sql" في كل مسارات
-      DashboardCellBase/StoryCell (`if self.base_sql:`) وفي حفظ الأساس
-      الجديد بعد التنفيذ (`if not cell_obj.base_sql:`).
-    - الخلايا المخفية (خارج نطاق القالب) لا تُمس، بنفس سياسة
-      refresh_dashboard التي تتجاهلها أصلاً.
-    - يرجع عدد الخلايا التي كان لها base_sql وأُفرغت فعلاً.
+    - القيمة الفارغة "" تُعامَل كـ "لا base_sql" في مسارات التنفيذ
+      وحفظ الأساس الجديد.
+    - الخلايا المخفية لا تُمس.
+    - يرجع عدد الخلايا التي أُفرغت فعلاً.
     """
     visible_limit = DASHBOARD_GAUGE_COUNT + template["cell_count"]
     cleared = 0
@@ -316,11 +316,9 @@ def _run_refresh(db, dm, settings: dict, dashboard_id: str, template: dict,
     """
     تنفيذ تحديث اللوحة مع مؤشر تقدّم وإشعار نتيجة، ثم st.rerun().
 
-    force=False: التحديث السريع المعتاد (base_sql المحفوظ يُعاد تنفيذه
-                 بدون AI، وAI فقط للخلايا الجديدة أو Story).
-    force=True : تحديث إجباري — يُفرغ base_sql للخلايا المرئية أولاً
-                 فيُعاد توليد SQL لكل منها عبر AI (راجع
-                 _clear_base_sql_for_visible_cells).
+    force=False: يُعاد تنفيذ base_sql المحفوظ بدون AI (AI فقط للخلايا
+                 الجديدة أو السرد).
+    force=True : يُفرغ base_sql للخلايا المرئية أولاً فيُعاد توليده.
     """
     status_placeholder = st.empty()
 
@@ -360,15 +358,18 @@ def _run_refresh(db, dm, settings: dict, dashboard_id: str, template: dict,
     st.rerun()
 
 
+# ══════════════════════════════════════════════════════════════
+#  صفحة تفاصيل اللوحة
+# ══════════════════════════════════════════════════════════════
+
 @trace_calls
 def _render_dashboard_actions_menu(db, dashboard_id: str, dashboard: dict, template: dict):
     """
-    🆕 قائمة إجراءات اللوحة الواحدة (popover): تحديث البيانات، تحديث
-    إجباري، إرسال إلى تقرير، إعادة تسمية.
+    قائمة إجراءات اللوحة: تحديث، تحديث إجباري، إرسال إلى تقرير، إعادة
+    تسمية.
 
-    ترجع (refresh_clicked, force_clicked) — التنفيذ الفعلي يتم في
-    المُستدعي بعد رسم الصف العلوي كاملاً، حتى يظهر مؤشر التقدّم أسفله
-    وليس داخل القائمة المنبثقة (التي تُغلق عند أول rerun).
+    ترجع (refresh_clicked, force_clicked)، والتنفيذ في المُستدعي حتى
+    يظهر مؤشر التقدّم خارج القائمة المنبثقة التي تُغلق عند أول rerun.
     """
     refresh_clicked = force_clicked = False
     with action_menu(f"dashboard_{dashboard_id}", "⚙️ إجراءات اللوحة"):
@@ -395,6 +396,7 @@ def _render_dashboard_actions_menu(db, dashboard_id: str, dashboard: dict, templ
 
 @trace_calls
 def _show_dashboard_detail(db):
+    """الصف العلوي، ثم القالب والفلاتر، ثم المؤشرات وخلايا القالب."""
     dashboard_id = st.session_state.current_dashboard_id
     dashboard = db.get_dashboard(dashboard_id)
     if not dashboard:
@@ -402,21 +404,19 @@ def _show_dashboard_detail(db):
         st.rerun()
         return
 
-    template = get_template(dashboard["template_id"])   # 🆕 مُحرَّك للأعلى
+    template = get_template(dashboard["template_id"])
 
     ai, settings = _build_ai_manager(db)
     dm = DashboardManager(db, ai)
     engine_name = settings.get("ai_engine", "gemini")
 
-    # 🆕 مزامنة views الفلاتر مرة واحدة لكل لوحة في الجلسة (تعالج لوحات
-    # أُنشئت قبل نظام الـ views). أي تعديل لاحق على الفلاتر يزامنها تلقائياً.
+    # مزامنة views الفلاتر مرة واحدة لكل لوحة في الجلسة (للوحات الأقدم من
+    # نظام الـ views). أي تعديل لاحق على الفلاتر يزامنها تلقائياً.
     _sync_flag = f"_views_synced_{dashboard_id}"
     if not st.session_state.get(_sync_flag):
         dm.sync_views(dashboard_id)
         st.session_state[_sync_flag] = True
 
-    # 🆕 صف علوي: العنوان + زر رجوع صغير + قائمة إجراءات واحدة تجمع
-    # (تحديث / تحديث إجباري / إرسال إلى تقرير / إعادة تسمية).
     title_col, back_col, menu_col = st.columns([6, 0.9, 2.4])
     with back_col:
         if st.button("↩️", key="back_to_dashboards", width="stretch", help="الرجوع إلى قائمة اللوحات"):
@@ -431,24 +431,24 @@ def _show_dashboard_detail(db):
             db, dashboard_id, dashboard, template,
         )
 
-    if refresh_clicked or force_clicked:
+    # pop يستهلك الطلب قبل التنفيذ، فلا يتكرر التحديث بعد st.rerun
+    # ولا يدخل في حلقة لو فشل.
+    auto_refresh = st.session_state.pop(_refresh_flag_key(dashboard_id), False)
+    if auto_refresh:
+        auto_refresh = _has_visible_questions(db, dashboard_id, template)
+
+    if refresh_clicked or force_clicked or auto_refresh:
         _run_refresh(
             db, dm, settings, dashboard_id, template, engine_name,
             force=force_clicked,
         )
 
-    # 🆕 تغيير قالب اللوحة بعد إنشائها — لا يحذف ولا يُحدِّث أي خلية
-    # مخزَّنة مسبقاً (راجع DashboardManager.update_dashboard_template
-    # للتفاصيل الكاملة). الخلايا التي تصبح خارج نطاق القالب الجديد
-    # تبقى محفوظة وتتوقف فقط عن الظهور/التحديث، وتعود فوراً لو أُعيد
-    # اختيار قالب يشملها من جديد.
     _render_template_switcher(db, dm, dashboard, dashboard_id)
 
-    st.divider()
+    #st.divider()
 
-    # الـ Slicers وفلتر التاريخ معاً في قائمة مطوية واحدة — فلتر
-    # التاريخ يشغل العمود الرابع (الأخير) ضمن نفس صف الفلاتر بدل قائمة
-    # مطوية منفصلة، فيظهر المستخدم كل عوامل التصفية في مكان واحد.
+    # الفلاتر وفلتر التاريخ معاً في قائمة مطوية واحدة؛ فلتر التاريخ يشغل
+    # الموضع الأخير ضمن نفس الصف.
     slicers = {s["position"]: s for s in db.get_dashboard_slicers(dashboard_id)}
 
     date_filter_position = DASHBOARD_SLICER_COUNT - 1
@@ -462,14 +462,11 @@ def _show_dashboard_detail(db):
         if s.get("table_name") and s.get("column_name") and s.get("selected_values")
     ) + (1 if date_filter_active else 0)
     slicer_label = "🔍 عوامل التصفية" + (f" — {active_count} مُفعَّل" if active_count else "")
-    with st.expander(slicer_label, expanded=False):
+    with st.expander(_filters_expander_label(dashboard_id, slicer_label), expanded=False):
         _render_slicer_panel(db, dm, dashboard_id, slicers, date_filter_position, date_filter)
 
-    st.divider()
+    #st.divider()
 
-    # dashboard["template_id"] قد يكون قديماً لو غُيِّر للتو في هذا
-    # التشغيل (str.rerun أعلاه يضمن قراءة القيمة المحدَّثة من الأصل
-    # في التشغيلة التالية، لذا لا حاجة لإعادة قراءته هنا يدوياً).
     cells = {c["position"]: c for c in db.get_dashboard_cells(dashboard_id)}
 
     st.markdown("##### 🎯 المؤشرات الرئيسية")
@@ -478,7 +475,7 @@ def _show_dashboard_detail(db):
         with gauge_cols[i]:
             _render_dashboard_cell(db, dm, settings, dashboard_id, i, cells.get(i))
 
-    st.divider()
+    #st.divider()
 
     layout_fn = LAYOUT_REGISTRY[template["layout_fn"]]
     base = DASHBOARD_GAUGE_COUNT
@@ -494,20 +491,11 @@ def _show_dashboard_detail(db):
 @trace_calls
 def _render_template_switcher(db, dm, dashboard: dict, dashboard_id: str) -> None:
     """
-    🆕 قائمة مطوية لتغيير قالب اللوحة الحالية في أي وقت بعد إنشائها.
+    قائمة مطوية لتغيير قالب اللوحة.
 
-    التغيير يمس فقط عمود dashboards.template_id (عبر
-    DashboardManager.update_dashboard_template) — لا يحذف ولا يُعدِّل
-    أي صف في dashboard_cells. الخلايا التي تخرج عن نطاق القالب الجديد
-    (position >= 4 + cell_count الجديد) تبقى محفوظة كما هي بالكامل،
-    فقط تتوقف عن الظهور في هذه الصفحة وعن الدخول في "تحديث البيانات"
-    — وتعود فوراً لو أُعيد اختيار قالب أكبر يشملها مجدداً، بدون أي
-    إعادة حساب أو استدعاء AI إضافي.
-
-    🆕 عنوان القائمة اتّبع نفس نمط بقية القوائم المطوية في الصفحة
-    (أيقونة + نص + حالة حالية بين شرطتين)، ليتطابق تماماً مع تسمية
-    "🔍 عوامل التصفية" أدناه — الشكل (الحجم/التباعد) موحَّد أصلاً عبر
-    apply_theme_css لكل expander في التطبيق.
+    التغيير يمس dashboards.template_id فقط: الخلايا الخارجة عن نطاق
+    القالب الجديد تبقى محفوظة ولا تُحدَّث، وتعود عند اختيار قالب يشملها
+    بدون استدعاء AI إضافي.
     """
     cur_template_id = dashboard["template_id"]
     switcher_label = f"🧩 قالب اللوحة — {get_template(cur_template_id)['name']}"
@@ -553,9 +541,8 @@ def _render_template_switcher(db, dm, dashboard: dict, dashboard_id: str) -> Non
 @trace_calls
 def _render_send_all_to_report_fields(db, dashboard_id: str, dashboard: dict, template: dict) -> None:
     """
-    🆕 حقول إرسال اللوحة إلى تقرير — تُرسم مباشرة داخل السياق الحالي
-    (قائمة إجراءات اللوحة)، بدون فتح popover خاص بها لأن Streamlit لا
-    يدعم تداخل popover داخل popover.
+    حقول إرسال اللوحة إلى تقرير. تُرسم داخل قائمة الإجراءات مباشرة لأن
+    Streamlit لا يدعم تداخل popover داخل popover.
     """
     from exporters.report_manager import ReportManager
 
@@ -605,27 +592,72 @@ def _render_send_all_to_report_fields(db, dashboard_id: str, dashboard: dict, te
                 notify("لا توجد خلايا محدَّثة (بنتيجة محفوظة) لإرسالها", kind="warning")
 
 
+# ══════════════════════════════════════════════════════════════
+#  عوامل التصفية
+# ══════════════════════════════════════════════════════════════
+
+@trace_calls
+def _filters_close_key(dashboard_id: str) -> str:
+    """مفتاح session_state الخاص بعدّاد إغلاق قائمة الفلاتر لكل لوحة."""
+    return f"_filters_close_count_{dashboard_id}"
+
+
+@trace_calls
+def _close_filters_expander(dashboard_id: str) -> None:
+    """طلب إظهار قائمة الفلاتر مطوية في التشغيلة التالية."""
+    key = _filters_close_key(dashboard_id)
+    st.session_state[key] = st.session_state.get(key, 0) + 1
+
+
+@trace_calls
+def _filters_expander_label(dashboard_id: str, label: str) -> str:
+    """
+    عنوان قائمة الفلاتر مع محرف غير مرئي يتبدّل بعد كل حفظ.
+
+    المتصفح يحتفظ بحالة فتح st.expander بين التشغيلات حتى مع
+    expanded=False؛ تغيّر العنوان يجعله يُعامَل كعنصر جديد فيظهر مطوياً،
+    دون أن يلاحظ المستخدم فرقاً في النص.
+    """
+    count = st.session_state.get(_filters_close_key(dashboard_id), 0)
+    return label + "\u200b" * (count % 2)
+
+
+@trace_calls
+def _active_filters(rows: list[dict]) -> set:
+    """
+    تمثيل الفلاتر المؤثرة على البيانات فقط، لمقارنة حالتين.
+
+    الفلتر بلا جدول أو عمود أو قيم لا يُصفّي شيئاً فيُتجاهل. ترتيب القيم
+    وموضع الفلتر في الصف لا يغيّران النتيجة، أما فلتر التاريخ فيُميَّز لأن
+    قيمتيه نطاق (من، إلى) وليستا اختياراً من قائمة. القيم تُقارن كنصوص
+    لأن المحفوظ قد يختلف نوعه عن القادم من قاعدة البيانات.
+    """
+    date_position = DASHBOARD_SLICER_COUNT - 1
+    active = set()
+    for row in rows:
+        table = row.get("table_name")
+        column = row.get("column_name")
+        values = row.get("selected_values") or []
+        if not (table and column and values):
+            continue
+        is_date = row.get("position") == date_position
+        active.add((is_date, table, column, tuple(sorted(str(v) for v in values))))
+    return active
+
+
 @trace_calls
 def _render_slicer_panel(db, dm, dashboard_id, slicers, date_filter_position, date_filter):
     """
-    🆕 عنوان القائمة المطوية الخارجية (المُعرَّف في المُستدعي أعلاه)
-    يتبع نفس نمط "أيقونة + نص + عداد الحالة" المستخدم في
-    _render_template_switcher. هنا فقط محتوى اللوحة: حقول الفلاتر ثم
-    صف الأزرار — "💾 حفظ الكل" هو الإجراء الأساسي البارز الوحيد
-    (type="primary")، و"↺ مسح الكل" أهدأ بجانبه (ثانوي افتراضي).
+    لوحة فلاتر لوحة موجودة: الحقول ثم "💾 حفظ الكل" (الإجراء الأساسي)
+    و"↺ مسح الكل".
 
-    تقليل rerun: القيم المميزة لكل فلتر (get_distinct_values) تُجلب
-    فقط عند تغيّر فعلي في (الجدول, العمود) — عبر بصمة مخزَّنة في
-    session_state (راجع _render_filter_fields_block) — لا في كل مرة
-    يُعاد فيها رسم اللوحة لأي سبب آخر (فتح/طي قائمة، الخ). التفاعل مع
-    قيم الاختيار (multiselect) نفسه لا يستدعي القاعدة إطلاقاً؛ الحفظ
-    الفعلي في project.db يحدث مرة واحدة فقط عند الضغط على "💾 حفظ الكل"
-    (استدعاء rerun صريح واحد بعده لتحديث عداد "مُفعَّل" في عنوان القائمة).
+    اختيار القيم لا يحفظ شيئاً. الحفظ والمسح يطلبان تحديث اللوحة فقط لو
+    تغيّرت الفلاتر المؤثرة فعلاً، تجنباً لتنفيذ استعلامات واستدعاءات AI
+    بلا داعٍ.
     """
-    slicers_existing = slicers  # dict keyed by position، بدون فلتر التاريخ (تم فصله مسبقاً)
     pending_rows = _render_filter_fields_block(
         dm, id_for_keys=dashboard_id,
-        slicers_existing=slicers_existing,
+        slicers_existing=slicers,  # بدون فلتر التاريخ (فُصل مسبقاً)
         date_filter_existing=date_filter,
         db=db,
     )
@@ -635,43 +667,51 @@ def _render_slicer_panel(db, dm, dashboard_id, slicers, date_filter_position, da
 
     with save_col:
         if st.button("💾 حفظ الكل", key=f"save_all_slicers_{dashboard_id}", width='stretch', type="primary"):
+            # المقارنة قبل الحفظ، لأن الحفظ يستبدل الحالة القديمة.
+            changed = (_active_filters(db.get_dashboard_slicers(dashboard_id))
+                       != _active_filters(pending_rows))
             dm.save_slicers(dashboard_id, pending_rows)
-            notify("تم حفظ كل الفلاتر", kind="success")
+            _close_filters_expander(dashboard_id)
+            if changed:
+                notify("تم حفظ كل الفلاتر", kind="success")
+                _request_refresh(dashboard_id)
+            else:
+                notify("لم يتغيّر أي فلتر، فلا حاجة لتحديث البيانات", kind="info")
             st.rerun()
 
     with reset_col:
         if st.button("↺ مسح الكل", key=f"reset_slicers_{dashboard_id}", width='stretch'):
+            had_filters = bool(_active_filters(db.get_dashboard_slicers(dashboard_id)))
             dm.reset_slicers(dashboard_id)
             slicer_count = DASHBOARD_SLICER_COUNT - 1
             for i in range(slicer_count):
                 for prefix in ("slicer_table_", "slicer_col_", "slicer_vals_",
                                "slicer_values_cache_"):
                     st.session_state.pop(f"{prefix}{dashboard_id}_{i}", None)
+                # بصمة (الجدول, العمود) تُمسح مع القيم، وإلا لا يُعاد جلبها
+                # عند اختيار نفس العمود مرة أخرى.
+                st.session_state.pop(f"slicer_values_cache_{dashboard_id}_{i}_sig", None)
             for key in (f"date_filter_table_{dashboard_id}", f"date_filter_col_{dashboard_id}",
                         f"date_filter_start_{dashboard_id}", f"date_filter_end_{dashboard_id}"):
                 st.session_state.pop(key, None)
             notify("تم مسح كل الفلاتر", kind="success")
+            if had_filters:
+                _request_refresh(dashboard_id)
             st.rerun()
 
-#----------------------------------------------
+
 @trace_calls
 def _render_filter_fields_block(dm, id_for_keys: str, slicers_existing: dict,
                                  date_filter_existing: dict, db=None) -> list[dict]:
     """
-    🆕 الجزء البنائي المشترك من عوامل التصفية (٣ فلاتر جدول+عمود+قيم +
-    فلتر تاريخ واحد) — بدون أي حفظ أو اعتماد على dashboard_id فعلي،
-    حتى يمكن استخدامه في مكانين:
-      (١) لوحة موجودة فعلاً (_render_slicer_panel يستدعيها ثم يحفظ).
-      (٢) شاشة "الإنشاء التلقائي بالذكاء الاصطناعي" قبل وجود أي لوحة —
-          القيم تُقرأ مباشرة من اختيارات المستخدم الحيّة بدون حفظ فوري.
+    حقول التصفية المشتركة (فلاتر جدول+عمود+قيم + فلتر تاريخ) بدون أي
+    حفظ، لتُستخدم في لوحة موجودة وفي شاشة الإنشاء التلقائي.
 
-    id_for_keys: بادئة فريدة لمفاتيح الـ widgets (dashboard_id فعلي أو
-    نص ثابت مثل "auto_dash" لشاشة الإنشاء التلقائي).
+    id_for_keys: بادئة مفاتيح الـ widgets (dashboard_id أو "auto_dash").
 
-    يُرجع قائمة صفوف بنفس شكل صفوف db.get_dashboard_slicers (بدون id/
-    dashboard_id): [{"position", "table_name", "column_name",
-    "selected_values"}, ...] — جاهزة للحفظ المباشر لاحقاً أو للتحويل
-    عبر DashboardManager.filters_from_slicer_rows.
+    القيم المميزة تُجلب فقط عند تغيّر (الجدول, العمود) لتقليل الاستعلامات.
+
+    يُرجع صفوفاً بشكل db.get_dashboard_slicers (بدون id/dashboard_id).
     """
     tables = dm.get_available_tables()
     slicer_count = DASHBOARD_SLICER_COUNT - 1
@@ -703,10 +743,6 @@ def _render_filter_fields_block(dm, id_for_keys: str, slicers_existing: dict,
                 )
 
                 if sel_column != "(بدون)":
-                    # 🆕 جلب القيم المميزة يعتمد على بصمة (الجدول, العمود)
-                    # المخزَّنة — يُعاد الجلب فقط عند تغيّرها فعلياً، فلا
-                    # rerun إضافي أو استعلام قاعدة بيانات زائد عند أي
-                    # تفاعل آخر في نفس اللوحة (مثل تغيير فلتر مجاور).
                     values_key = f"slicer_values_cache_{id_for_keys}_{i}"
                     cache_sig_key = f"{values_key}_sig"
                     current_sig = (sel_table, sel_column)
@@ -745,14 +781,13 @@ def _render_filter_fields_block(dm, id_for_keys: str, slicers_existing: dict,
     })
 
     return pending_rows
-# ----------------------------------------------
+
 
 @trace_calls
 def _render_date_filter_fields_generic(dm, id_for_keys: str, existing: dict, db=None):
     """
-    نفس _render_date_filter_fields القديمة، مُعمَّمة لقبول id_for_keys
-    بدل dashboard_id مباشرة، وdb اختياري (لقراءة settings/_date_cols_
-    — يُمرَّر من الطرفين، أو يُؤخَذ من dm.db لو لم يُمرَّر).
+    حقول فلتر التاريخ (جدول، عمود، من، إلى). يُرجع (الجدول, العمود,
+    [البداية, النهاية]) أو قائمة فارغة لو النطاق غير مكتمل أو غير صحيح.
     """
     import datetime as _dt
 
@@ -813,19 +848,20 @@ def _render_date_filter_fields_generic(dm, id_for_keys: str, existing: dict, db=
 
 @trace_calls
 def _render_date_filter_fields(db, dm, dashboard_id, existing):
-    """يبقى بنفس التوقيع القديم للتوافق — يُفوّض للنسخة المُعمَّمة."""
+    """توقيع محفوظ للتوافق؛ يُفوّض للنسخة المُعمَّمة."""
     return _render_date_filter_fields_generic(dm, dashboard_id, existing, db=db)
+
+
+# ══════════════════════════════════════════════════════════════
+#  الخلايا والقوالب
+# ══════════════════════════════════════════════════════════════
 
 @trace_calls
 def _render_dashboard_cell(db, dm, settings, dashboard_id, position, cell_row):
     """
-    نقطة الدخول الموحّدة لعرض/تحرير خلية واحدة — تبني كائن الخلية
-    المناسب عبر core.dashboard_cells.create_cell() (بما فيها EmptyCell
-    لو لم تُهيَّأ الخلية بعد) وتستدعي عليه الدوال الموحّدة بغض النظر عن
-    نوعها الفعلي. لا تُستدعى إطلاقاً لمواضع خارج نطاق القالب الحالي —
-    الاستدعاء يقتصر على المواضع التي يبنيها layout_fn الخاص بالقالب
-    المختار حالياً + صف الـ Gauges الثابت، وهذا وحده كافٍ لإخفاء أي
-    خلايا "زائدة" محفوظة من قالب أكبر سابق دون أي فلترة إضافية هنا.
+    عرض/تحرير خلية واحدة عبر create_cell() (بما فيها EmptyCell). تُستدعى
+    فقط لمواضع القالب الحالي وصف المؤشرات، وهذا يكفي لإخفاء الخلايا
+    المحفوظة الزائدة.
     """
     edit_key = f"editing_cell_{dashboard_id}_{position}"
     is_gauge_row = position < DASHBOARD_GAUGE_COUNT
@@ -835,7 +871,6 @@ def _render_dashboard_cell(db, dm, settings, dashboard_id, position, cell_row):
 
     with st.container(border=True):
         if cell_row and cell_row.get("question") and not st.session_state.get(edit_key):
-            # زر "⁝" أعلى الخلية (بجانب عنوانها) بدل ظهوره أسفل النتيجة
             title_col, menu_col = st.columns([5, 1])
             with title_col:
                 title = cell_obj.title or cell_obj.label
@@ -923,6 +958,7 @@ LAYOUT_REGISTRY = {
     "layout_2col_big": layout_2col_big,
 }
 
+
 @trace_calls
 def _cell_payload(row: dict) -> dict:
     """تحويل صف خلية خام إلى شكل مبسّط جاهز للتخزين في بلوك 'dashboard'."""
@@ -935,8 +971,8 @@ def _cell_payload(row: dict) -> dict:
 
 @trace_calls
 def _build_dashboard_snapshot(db, dashboard_id: str, template: dict):
-    """بناء (gauges, columns) بنفس تخطيط القالب الحالي — يشمل فقط
-    الخلايا المُهيَّأة ولها نتيجة محفوظة فعلياً."""
+    """بناء (gauges, columns) بتخطيط القالب الحالي — يشمل فقط الخلايا
+    المُهيَّأة التي لها نتيجة محفوظة."""
     rows = {r["position"]: r for r in db.get_dashboard_cells(dashboard_id)}
 
     gauges = []
@@ -956,5 +992,3 @@ def _build_dashboard_snapshot(db, dashboard_id: str, template: dict):
         columns.append(col_cells)
 
     return gauges, columns
-
-    
