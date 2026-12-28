@@ -56,6 +56,20 @@ Story Telling (خطة استعلامات ثم كتابة). الإجابة تُك
   بعد عرض نتيجة السؤال الأخير — راجع ui/chat.py).
 - الذاكرة والملخص داخليان بالكامل: لا يُعرضان ولا يُعدَّلان من المستخدم.
 
+ذاكرة أنواع الجدول والرسم البياني والتحليل النصي:
+-----------------------------------------------------
+تُمرَّر من ui/chat.py عبر conversation_context، فيقرؤها الـ builder دون
+معاملات إضافية في AIManager. خارج هذا السياق (لوحات المعلومات مثلاً) لا
+يتغير أي prompt.
+- SQL (build): السؤال، واستعلام SQL الناتج، وأول _MEMORY_ROWS صفوف من
+  النتيجة، ليُفهم سؤال مثل «وماذا عن الشهر السابق؟» أو «فصّل الأول منهم».
+- التحليل النصي (الخطة والكتابة): الأسئلة السابقة فقط.
+- lite: الأسئلة السابقة وآخر SQL فقط (بلا صفوف) في مسار الجدول والرسم.
+- عدد الأسئلة المتذكَّرة QA_HISTORY_TURNS.
+- تعريفات المستخدم (مثل «باقي الخطة = خطة الشهر - السليم») تُستخرج من كل
+  أسئلة الجلسة وتدخل قسم USER DEFINITIONS المُلزِم قبل السؤال مباشرة، في
+  prompts SQL والخطة. لا تسقط بميزانية lite ولا بقدم السؤال.
+
 🆕 تخفيف حجم الـ prompt (مرحلة الإجابة):
 ----------------------------------------------
 - الأعداد العشرية في DATA تُقرَّب إلى _NUM_DECIMALS خانات (_fmt_cell)؛
@@ -148,13 +162,15 @@ import re
 import json
 import math
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 import pandas as pd
 
 from config import (
     SAMPLE_ROWS, STORY_MAX_QUERIES, QA_MAX_QUERIES, QA_ANSWER_LENGTHS,
-    QA_SUMMARY_MAX_CHARS,
+    QA_SUMMARY_MAX_CHARS, QA_HISTORY_TURNS,
     OLLAMA_CHARS_PER_TOKEN, OLLAMA_NUM_PREDICT_SQL, OLLAMA_NUM_PREDICT_PLAN,
     OLLAMA_NUM_PREDICT_ANSWER, OLLAMA_NUM_PREDICT_SUMMARY,
     OLLAMA_QA_MAX_QUERIES, OLLAMA_STORY_MAX_QUERIES, OLLAMA_STORY_ROWS,
@@ -218,6 +234,72 @@ _FACTS_MAX_SUM_COLUMNS = 6
 _FACTS_SKIP_SUM_RE = re.compile(
     r"(^|_)(id|code|no|num|key|uuid|year|month|day|quarter|week)$|^(id|code)(_|$)"
     r"|كود|معرف|رقم|سنه|سنة|شهر|يوم|ربع|اسبوع|أسبوع", re.I)
+
+# ── ذاكرة المحادثة لأنواع الجدول والرسم البياني والتحليل النصي ──
+# صفوف النتيجة السابقة وطول الـ SQL المرسَلان مع كل سؤال سابق
+_MEMORY_ROWS = 5
+_MEMORY_SQL_MAX_CHARS = 800
+_MEMORY_CELL_MAX_CHARS = 40
+# ContextVar وليس متغيراً عاماً: لكل جلسة Streamlit خيط مستقل فلا تختلط المحادثات
+_CONVERSATION: ContextVar = ContextVar("datalens_conversation", default=())
+# تعريفات المستخدم منفصلة عن السجل: لا تُقتطع معه بعد QA_HISTORY_TURNS
+_DEFINITIONS: ContextVar = ContextVar("datalens_definitions", default=())
+_MAX_DEFINITIONS = 5
+_DEFINITION_MAX_CHARS = 300
+# سؤال يعرّف مصطلحاً: «س = أ - ب»، أو عبارة تعريف صريحة
+_DEFINITION_RE = re.compile(
+    r"(?<![<>!])=[^=]*?(\s[-+*/×÷−–]\s|\bناقص\b|\bزائد\b)"
+    r"|يساو[يى]|عبارة عن|المقصود ب|يعني|تعريف|يُ?حسب (عن طريق|من|بطرح|بقسمة)")
+
+
+@contextmanager
+def conversation_context(history: Optional[list]):
+    """
+    تفعيل ذاكرة المحادثة أثناء تنفيذ سؤال واحد. كل عنصر:
+    {"question", "sql"?, "df"?, "answer"?} — ويُحتفظ بآخر QA_HISTORY_TURNS.
+    تُلغى تلقائياً عند الخروج حتى لا تتسرب إلى prompts أخرى.
+    """
+    turns = tuple(history or ())
+    # dict.fromkeys: حذف التكرار مع بقاء الترتيب (الأحدث في النهاية)
+    definitions = tuple(dict.fromkeys(
+        " ".join(str(t.get("question", "")).split())[:_DEFINITION_MAX_CHARS]
+        for t in turns if _DEFINITION_RE.search(str(t.get("question", "")))
+    ))[-_MAX_DEFINITIONS:]
+    token = _CONVERSATION.set(turns[-QA_HISTORY_TURNS:])
+    def_token = _DEFINITIONS.set(definitions)
+    try:
+        yield
+    finally:
+        _CONVERSATION.reset(token)
+        _DEFINITIONS.reset(def_token)
+
+
+# عبارات تدل على أن السؤال لا يُفهم وحده
+_FOLLOW_UP_RE = re.compile(
+    r"^\s*(و(ماذا|كم|ما|من|هل|أيضا|أيضاً)\b|ماذا عن|طب\b|طيب\b|فصّ?ل|اعرضه|نفس)"
+    r"|(^|\s)(منهم|منها|لهم|لهذا|لنفس|نفس ال\S+|السابقة?|ذلك|هؤلاء)(\s|$|[؟?])")
+
+
+def depends_on_memory(question: str, sql: str) -> bool:
+    """
+    هل اعتمد جواب هذا السؤال على ذاكرة المحادثة؟ يُستعمل لمنع حفظه مثالاً في
+    RAG، لأن سؤالاً مثل «وماذا عن الشهر السابق؟» مع SQL كامل الفلاتر يضلل
+    أسئلة لاحقة. تقدير محافظ: عبارة متابعة، أو قيمة نصية في SQL منقولة من
+    استعلام سابق ولم ترد في السؤال.
+    """
+    turns = _CONVERSATION.get()
+    if not turns:
+        return False
+    # مع وجود تعريفات قد يعتمد SQL عليها دون أي علامة في السؤال
+    if _DEFINITIONS.get():
+        return True
+    if _FOLLOW_UP_RE.search(question or ""):
+        return True
+    previous = " ".join(str(t.get("sql") or "") for t in turns)
+    return any(
+        value not in (question or "") and f"'{value}'" in previous
+        for value in re.findall(r"'([^']+)'", sql or ""))
+
 
 # ── System Prompt الثابت ──────────────────────────────────────
 DEFAULT_AI_RULES = """أنت محلل بيانات محترف ومهمتك إنتاج استعلام SQL صحيح قابل للتنفيذ على DuckDB.
@@ -360,6 +442,75 @@ class PromptBuilder:
         self.rag_columns = list(rag_columns or [])
 
     # ──────────────────────────────────────────────────────────
+    #  أقسام ذاكرة المحادثة (راجع conversation_context)
+    # ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _definitions_text() -> str:
+        """نص تعريفات المستخدم المُلزِمة (فارغ لو لا يوجد)."""
+        definitions = _DEFINITIONS.get()
+        if not definitions:
+            return ""
+        return (
+            "عرّف المستخدم ما يلي في أسئلة سابقة، وهو مُلزِم. إن ورد المصطلح في السؤال "
+            "الحالي فاحسبه بالمعادلة نفسها وبالأعمدة نفسها، ولا تستبدلها بأي عمود أو "
+            "مثال آخر. وإن طُلب بوحدة أخرى (كالوزن) فطبّق المعادلة نفسها على أعمدة تلك "
+            "الوحدة المقابلة لكل طرف. عند التعارض يُعتمد الأحدث.\n"
+            + "\n".join(f"- {d}" for d in definitions))
+
+    def _definition_parts(self) -> list:
+        """قسم USER DEFINITIONS للمسار السحابي."""
+        text = self._definitions_text()
+        return [self._section("USER DEFINITIONS", text)] if text else []
+
+    def _sql_memory_parts(self) -> list:
+        """
+        قسم الأسئلة السابقة ونتائجها لمرحلة كتابة SQL (المسار السحابي).
+        قائمة فارغة لو لا ذاكرة.
+        """
+        turns = _CONVERSATION.get()
+        if not turns:
+            return []
+
+        def clip(value) -> str:
+            return " ".join(self._fmt_cell(value).split())[:_MEMORY_CELL_MAX_CHARS]
+
+        lines = [
+            "سياق لفهم أسئلة المتابعة فقط. لو كان السؤال الحالي متابعة فورِّث فلاتر "
+            "آخر استعلام ذي صلة ومعادلاته الحسابية ما لم يغيّرها المستخدم، ولو ذكر كياناً مختلفاً أو "
+            "موضوعاً جديداً فلا تورِّثها."
+        ]
+        for i, turn in enumerate(turns, 1):
+            lines.append(f"[{i}] سؤال: {turn.get('question', '')}")
+            sql = str(turn.get("sql") or "").strip()
+            df = turn.get("df")
+            if sql:
+                lines.append("SQL: " + sql[:_MEMORY_SQL_MAX_CHARS])
+            if df is not None and not df.empty:
+                lines.append(f"النتيجة (أول {min(len(df), _MEMORY_ROWS)} من {len(df)} صف):")
+                lines.append(" | ".join(str(c) for c in df.columns))
+                lines.extend(
+                    " | ".join(clip(v) for v in row)
+                    for row in df.head(_MEMORY_ROWS).itertuples(index=False, name=None))
+            if turn.get("answer"):
+                lines.append("جواب: " + self._compact_answer(str(turn["answer"])))
+        return [self._section("PREVIOUS Q&A", "\n".join(lines))]
+
+    def _question_memory_parts(self) -> list:
+        """قسم الأسئلة السابقة وحدها للتحليل النصي (الخطة والكتابة)."""
+        turns = _CONVERSATION.get()
+        if not turns:
+            return []
+        lines = ["لفهم المقصود من السؤال الحالي فقط، وليست مصدراً لأي رقم:"]
+        lines += [f"[{i}] {t.get('question', '')}" for i, t in enumerate(turns, 1)]
+        return [self._section("PREVIOUS QUESTIONS", "\n".join(lines))]
+
+    @staticmethod
+    def _memory_questions() -> list:
+        """الأسئلة السابقة بلا SQL ولا نتائج (لمسار lite)."""
+        return [{"question": t.get("question", "")} for t in _CONVERSATION.get()]
+
+    # ──────────────────────────────────────────────────────────
     #  بناء الـ Prompt الأساسي
     # ──────────────────────────────────────────────────────────
 
@@ -382,10 +533,15 @@ class PromptBuilder:
         في الـ SQL.
         """
         if self.lite:
+            rules = self._lite_sql_rules(result_type)
+            turns = list(_CONVERSATION.get())
+            if any(t.get("sql") for t in turns):
+                rules += ("\nFollow-up questions: you may also reuse the filter values of the "
+                          "previous SQL, unless the question names something different.")
             return self._lite_assemble(
-                question, stage="sql", rules=self._lite_sql_rules(result_type),
+                question, stage="sql", rules=rules,
                 cue="SQL QUERY:", reminder=_LITE_SQL_REMINDER,
-                knowledge_context=knowledge_context,
+                knowledge_context=knowledge_context, history=turns,
             )
 
         parts = []
@@ -413,6 +569,10 @@ class PromptBuilder:
         # 5. Result Type hint (اختياري)
         if result_type:
             parts.append(self._section("RESULT TYPE", self._build_result_hint(result_type)))
+
+        # 5b. الأسئلة السابقة ونتائجها، قريبة من السؤال الحالي
+        parts.extend(self._sql_memory_parts())
+        parts.extend(self._definition_parts())
 
         # 6. Question
         parts.append(self._section("QUESTION", question))
@@ -773,6 +933,7 @@ class PromptBuilder:
         parts = [
             self._section("RULES", rules),
             self._section("DATA", data_text + note),
+            *self._question_memory_parts(),
             self._section("QUESTION", question),
             "التحليل النصي (Markdown):",
         ]
@@ -797,7 +958,7 @@ class PromptBuilder:
             return self._lite_assemble(
                 question, stage="plan", rules=self._lite_plan_rules("story"),
                 cue="JSON PLAN:", reminder=_LITE_PLAN_REMINDER,
-                knowledge_context=knowledge_context,
+                knowledge_context=knowledge_context, history=self._memory_questions(),
             )
 
         parts = [
@@ -812,6 +973,8 @@ class PromptBuilder:
             parts.append(self._section("SAMPLE DATA", sample_text))
         parts.extend(self._knowledge_parts(knowledge_context))
         parts.extend(self._examples_parts("plan"))
+        parts.extend(self._question_memory_parts())
+        parts.extend(self._definition_parts())
         parts.append(self._section("QUESTION", question))
         parts.append("JSON PLAN:")
         prompt = "\n\n".join(parts)
@@ -888,6 +1051,7 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
             self._section("RULES", rules),
             *self._knowledge_parts(knowledge_context),
             self._section("DATA", full_data_text),
+            *self._question_memory_parts(),
             self._section("QUESTION", question),
             "التحليل النصي (Markdown):",
         ]
@@ -980,6 +1144,11 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
                     q = q[:OLLAMA_HISTORY_QUESTION_CHARS].rstrip() + " …"
                 if q:
                     lines.append(f"[{i}] {q}")
+            # آخر SQL (إن وُجد) يحفظ الأعمدة والفلاتر بتكلفة أقل من صفوف النتيجة
+            last_sql = next(
+                (str(t["sql"]) for t in reversed(list(history)) if t.get("sql")), "")
+            if last_sql:
+                lines.append("Previous SQL: " + " ".join(last_sql.split())[:_MEMORY_SQL_MAX_CHARS])
             return "\n".join(lines)
 
         lines = []
@@ -1062,6 +1231,7 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         history_text = self._format_qa_history(history, compact=True)
         if history_text:
             parts.append(self._section("PREVIOUS Q&A", history_text))
+        parts.extend(self._definition_parts())
         parts.append(self._section("QUESTION", question))
         parts.append("JSON PLAN:")
         prompt = "\n\n".join(parts)
@@ -1649,6 +1819,8 @@ Rules:
                 parts.append(self._lite_section("SUMMARY", summary_text))
             if keep["previous"] and history_text:
                 parts.append(self._lite_section("PREVIOUS QUESTIONS", history_text))
+            if self._definitions_text():
+                parts.append(self._lite_section("USER DEFINITIONS", self._definitions_text()))
             parts.append(self._lite_section("QUESTION", question))
             if PROMPT_RULES_REMINDER and reminder:
                 parts.append(self._lite_section("REMINDER", reminder))
@@ -1732,6 +1904,12 @@ Rules:
         parts = [self._lite_section("RULES", rules)]
         if sub:
             parts.append(self._lite_section("SCHEMA", self._lite_schema_text(sub)))
+        # بدون آخر SQL يضيع فلتر سؤال المتابعة أثناء التصحيح
+        history_text = self._format_qa_history(list(_CONVERSATION.get()), lite=True)
+        if history_text:
+            parts.append(self._lite_section("PREVIOUS QUESTIONS", history_text))
+        if self._definitions_text():
+            parts.append(self._lite_section("USER DEFINITIONS", self._definitions_text()))
         parts += [
             self._lite_section("QUESTION", question),
             self._lite_section("FAILED SQL", failed_sql),
@@ -1934,6 +2112,8 @@ Rules:
         rules = self._story_writing_rules_lite()
         top_rows = max(1, min(int(max_rows), OLLAMA_STORY_ROWS))
 
+        history_text = self._format_qa_history(self._memory_questions(), lite=True)
+
         def render(rows: int, kn: str) -> str:
             parts = [self._lite_section("RULES", rules)]
             if kn:
@@ -1942,6 +2122,8 @@ Rules:
                 self._lite_dataset_block(i, ds["title"], ds["df"], rows) for i, ds in enumerate(datasets, 1)
             )
             parts.append(self._lite_section("DATA", data))
+            if history_text:
+                parts.append(self._lite_section("PREVIOUS QUESTIONS", history_text))
             parts.append(self._lite_section("QUESTION", question))
             parts.append("Markdown analysis (Arabic):")
             return "\n\n".join(parts)
@@ -1950,6 +2132,11 @@ Rules:
         steps = self._row_steps(top_rows)
         dropped: list = []
         prompt = render(steps[0], knowledge)
+        # الذاكرة أول ما يُضحّى به: البيانات أهم لصحة التحليل
+        if len(prompt) > budget and history_text:
+            history_text = ""
+            dropped.append("previous")
+            prompt = render(steps[0], knowledge)
         if len(prompt) > budget and knowledge:
             knowledge = ""
             dropped.append("knowledge")

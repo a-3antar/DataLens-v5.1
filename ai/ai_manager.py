@@ -161,6 +161,7 @@ _rag_context(question, schema, dashboard_id) يسترجع أوصاف أعمدة 
 الالتقاط: _capture_example(...) بعد نجاح استعلام بنتيجة غير فارغة (ask؛ والاستعلام الأول
 من answer_question لأنه الذي يجيب السؤال مباشرة) يُرسَل إلى خيط خلفية مستقل (executor بعامل
 واحد مع copy_context) فلا يتأخر الرد بسبب التضمين. أخطاؤه تُسجَّل فقط.
+أسئلة المتابعة المعتمدة على ذاكرة المحادثة (depends_on_memory) لا تُلتقط.
 التتبّع: result["rag"] (عند الاستخدام فقط) = {"columns": [{"ref","score","ambiguous"}],
 "examples": [{"ref","score","question","sql"}]} — ما استُرجع لهذا السؤال (قد يستبعد
 PromptBuilder منه ما لا يتسع له schema الـ prompt)، وهو ما تقرؤه الواجهة وأداة القياس،
@@ -184,6 +185,7 @@ from ai.gemini                    import GeminiEngine
 from ai.ollama                    import OllamaEngine
 from ai.openai_compatible_engine  import OpenAICompatibleEngine, get_registry_entry
 from ai.merged_prompt_builder import MergedPromptBuilder as PromptBuilder
+from ai.prompt_builder import depends_on_memory
 from ai.lite_context              import select_schema, filter_relations, ground_values
 from core.project_db              import ProjectDB
 from core.query_engine            import QueryEngine, _STRING_LITERAL_SPLIT
@@ -805,7 +807,9 @@ class AIManager:
                     result["rag"] = rag["trace"]
                 # 🆕 التقاط المثال بعد استقرار النتيجة النهائية (قد يكون SQL صُحّح فعلاً)؛
                 # الفارغ فعلياً لا يُلتقط ولا ما ينتظر اختيار المستخدم
-                if "value_resolution" not in result:
+                # سؤال المتابعة لا يُفهم خارج محادثته، فلا يصلح مثالاً
+                if ("value_resolution" not in result
+                        and not depends_on_memory(question, result["sql"])):
                     self._capture_example(question, result["sql"], result["df"], schema, dashboard_id)
                 return result
 

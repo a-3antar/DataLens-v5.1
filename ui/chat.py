@@ -58,6 +58,14 @@ ui/chat.py
 - الذاكرة والملخص داخليان بالكامل: لا يُعرضان ولا يُعدَّلان من المستخدم.
 - "🗑️ مسح تاريخ المحادثة" يمسح الذاكرة (بطاقات الجلسة) والملخص معاً.
 
+ذاكرة أنواع الجدول والرسم البياني والتحليل النصي:
+--------------------------------------------------
+سجل مشترك من بطاقات الجلسة الناجحة (_build_conversation_memory) يُمرَّر
+عبر ai.prompt_builder.conversation_context: الجدول والرسم يتذكران السؤال
+ونتيجته (SQL وعينة صفوف)، والتحليل النصي يتذكر الأسئلة فقط. نوعا gauge
+وkpi بلا ذاكرة. ونوع qa يستقبل الأسئلة أيضاً حتى تسري عليه تعريفات المستخدم
+المذكورة في الأنواع الأخرى.
+
 🆕 مسح خانة السؤال بعد الإجابة:
 ---------------------------------
 st.session_state.pop(مفتاح_الـ widget) بعد إنشاء الـ widget لا يمسح
@@ -129,6 +137,7 @@ from ui.common import (
     render_themed_table, THEME_COLORS,
 )
 from ai.ai_manager import build_ai_manager
+from ai.prompt_builder import conversation_context
 from ai import speech_manager as speech
 from core.auth import AuthManager
 from core.dashboard_cells.cells import _build_chart_figure, _apply_chart_layout_tweaks
@@ -712,6 +721,28 @@ def _build_qa_history() -> list:
 
 
 @trace_calls
+def _build_conversation_memory() -> list:
+    """
+    ذاكرة الجدول والرسم البياني والتحليل النصي: أسئلة هذه الجلسة الناجحة
+    بالترتيب الزمني. الجدول/الرسم يحملان SQL والنتيجة، وqa جوابه، والتحليل
+    النصي سؤاله فقط. ما يُرسَل فعلياً من كل عنصر يقرره PromptBuilder.
+    """
+    turns = []
+    for item in st.session_state.get(_THREAD_KEY, []):
+        r = item.get("result") or {}
+        kind = item.get("result_type")
+        if not r.get("ok") or kind not in ("table", "chart", "story", "qa"):
+            continue
+        turn = {"question": item["question"]}
+        if kind in ("table", "chart"):
+            turn.update(sql=r.get("sql"), df=r.get("df"))
+        elif kind == "qa":
+            turn["answer"] = r.get("answer")
+        turns.append(turn)
+    return turns
+
+
+@trace_calls
 def _flush_pending_summary(ai) -> None:
     """
     🆕 تنفيذ تحديث الملخص التراكمي المعلَّق (إن وُجد) كاستفسار AI
@@ -769,21 +800,29 @@ def _handle_submit(db, ai, settings: dict, question: str) -> None:
     st.toast(f"⏳ {spinner_msg}", icon="💡")
 
     if result_type == "story":
-        result = ai.tell_story(question, ai_rules=settings.get("ai_rules"))
+        # الأسئلة وحدها: تصحيح استعلام فاشل داخل التحليل يبني prompt SQL أيضاً
+        questions = [{"question": t["question"]} for t in _build_conversation_memory()]
+        with conversation_context(questions):
+            result = ai.tell_story(question, ai_rules=settings.get("ai_rules"))
     elif result_type == "qa":
         # 🆕 آخر الأسئلة/الأجوبة + الملخص التراكمي الداخلي يُرسَلان للـ AI
         # فقط (لا يُعرضان) — يُبنى history قبل إضافة هذا السؤال للسجل.
-        result = ai.answer_question(
-            question, ai_rules=settings.get("ai_rules"),
-            answer_length=answer_length, history=_build_qa_history(),
-            summary=st.session_state.get(_SUMMARY_KEY, ""),
-        )
+        # أسئلة كل الأنواع لاستخراج تعريفات المستخدم منها
+        questions = [{"question": t["question"]} for t in _build_conversation_memory()]
+        with conversation_context(questions):
+            result = ai.answer_question(
+                question, ai_rules=settings.get("ai_rules"),
+                answer_length=answer_length, history=_build_qa_history(),
+                summary=st.session_state.get(_SUMMARY_KEY, ""),
+            )
     else:
         # 🆕 Smart Value Resolver مفعَّل لنتائج SQL المفردة (جدول/رسم/gauge/KPI)
-        result = ai.ask(
-            question, result_type=result_type, ai_rules=settings.get("ai_rules"),
-            resolve_values=result_type in _RESOLVER_RESULT_TYPES,
-        )
+        memory = _build_conversation_memory() if result_type in ("table", "chart") else []
+        with conversation_context(memory):
+            result = ai.ask(
+                question, result_type=result_type, ai_rules=settings.get("ai_rules"),
+                resolve_values=result_type in _RESOLVER_RESULT_TYPES,
+            )
 
     chat_id = str(uuid.uuid4())
     db.save_chat_result(
