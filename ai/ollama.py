@@ -185,6 +185,8 @@ class OllamaEngine(BaseEngine):
         }
         if json_mode:
             payload["format"] = "json"
+        # مراحل الكتابة النثرية فقط: العقوبة في SQL تعاقب تكرار أسماء الأعمدة المطلوب
+        if prompt.rstrip().endswith(("(Markdown):", "(Arabic):")): payload["options"]["repeat_penalty"] = 1.15
 
         logger.info(
             "Ollama request: model=%s num_ctx=%d num_predict=%d prompt_chars=%d "
@@ -234,7 +236,7 @@ class OllamaEngine(BaseEngine):
                     "(model=%s) — the start of the prompt (rules) may have been dropped",
                     prompt_eval_count, int(_TRUNCATION_WARN_RATIO * 100), self.num_ctx, self.model,
                 )
-            return {"ok": True, "text": text}
+            return {"ok": True, "text": text, "truncated": data.get("done_reason") == "length"}
 
         except httpx.ConnectError:
             msg = f"تعذر الاتصال بـ Ollama على {self.base_url}"

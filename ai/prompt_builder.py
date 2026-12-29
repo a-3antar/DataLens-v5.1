@@ -849,6 +849,8 @@ class PromptBuilder:
                 continue
             if not self._example_fits(ex, schema or {}):
                 continue
+            # السؤال المكرر لا يضيف معلومة ويستهلك نافذة السياق
+            if any(o["question"].casefold() == question.casefold() for o in out): continue
             out.append({"question": question, "sql": sql})
             if len(out) >= limit:
                 break
@@ -1442,7 +1444,7 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
         if answer_length == "short":
             length_rules = (
                 "Length: short but backed by numbers (about 3-6 sentences). First sentence = the direct "
-                "answer. Then add context from DATA (share of total, comparison, top 2 items). "
+                "answer. Add comparisons or top items ONLY if those rows exist in DATA. "
                 "If the user asks for a list or ranking, show it fully. No opinion unless truly needed."
             )
         else:
@@ -2116,7 +2118,7 @@ Rules:
         """
         summary_text = self._format_qa_summary(summary, True)
         history_text = self._format_qa_history(history, lite=True)
-        knowledge = self._limit_text(knowledge_context, OLLAMA_KNOWLEDGE_MAX_CHARS)
+        knowledge = ""  # أوصاف أعمدة غير موجودة في DATA تغري النموذج الصغير باختلاق قيمها
         facts = self._facts_block(datasets) if QA_FACTS_ENABLED else ""
         notes_text = "\n".join(f"- {n}" for n in notes) if notes else ""
         failed_text = "\n".join(f"- {f['title']}: {f.get('error', '')}" for f in failed) if failed else ""

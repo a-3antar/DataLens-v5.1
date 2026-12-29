@@ -187,6 +187,7 @@ from ai.openai_compatible_engine  import OpenAICompatibleEngine, get_registry_en
 from ai.merged_prompt_builder import MergedPromptBuilder as PromptBuilder
 from ai.prompt_builder import depends_on_memory
 from ai.lite_context              import select_schema, filter_relations, ground_values
+from ai.lite_guard import ensure_year, add_breakdown, guard_answer
 from core.project_db              import ProjectDB
 from core.query_engine            import QueryEngine, _STRING_LITERAL_SPLIT
 from core.dashboard_views import DashboardViews
@@ -775,6 +776,8 @@ class AIManager:
 
             last_sql = extract_result["sql"]
             logger.info("SQL extracted (attempt %d): %s...", attempt, last_sql[:60])
+            # النماذج المحلية تغفل السنة مع اسم الشهر؛ لا يُطبق على اللوحات كي لا تثبت السنة في SQL المحفوظ
+            if self._is_local() and not dashboard_id: last_sql = ensure_year(last_sql, question)
 
             # 🆕 فحص القيم النصية قبل التنفيذ (راجع توثيق الوحدة)
             last_sql, pre_fixes = self._prevalidate_values(
@@ -1488,6 +1491,7 @@ class AIManager:
 
         for attempt in range(1, self.max_tries + 1):
             if current != executed_sql:
+                if self._is_local(): current = ensure_year(current, question)
                 current, pre_fixes = self._prevalidate_values(current, dashboard_id, interactive=False)
                 value_fixes.extend(pre_fixes)
                 run = self.qe.run(current, dashboard_id=dashboard_id)
@@ -1757,6 +1761,8 @@ class AIManager:
                 "error_type": last_error_type,
             }
 
+        # السؤال التحليلي يحتاج توزيعاً لا رقماً إجمالياً فقط
+        if self._is_local(): queries_plan = add_breakdown(queries_plan, question, schema)
         # ── المرحلة ٢: تنفيذ كل استعلام (بدون Slicers) ──
         executed = []
         all_value_fixes = []
@@ -1855,6 +1861,8 @@ class AIManager:
             }
 
         answer_text = self.engine.clean_response(send_result["text"]).strip()
+        # أرقام الإجابة المحلية تُطابَق مع البيانات قبل عرضها
+        if self._is_local(): answer_text = guard_answer(send_result, answer_text, question, successful, answer_length)
         if send_result.get("truncated"):
             # الرد قُطع عند سقف التوكنات: لا نعرضه كأنه كامل
             answer_text += "\n\n⚠️ _قُطعت الإجابة قبل اكتمالها؛ أعد إرسال السؤال أو اطلب إجابة مختصرة._"
