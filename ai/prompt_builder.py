@@ -163,6 +163,7 @@ import json
 import math
 import logging
 from contextlib import contextmanager
+from datetime import date
 from contextvars import ContextVar
 from typing import Optional
 
@@ -301,6 +302,38 @@ def depends_on_memory(question: str, sql: str) -> bool:
         for value in re.findall(r"'([^']+)'", sql or ""))
 
 
+# ── أقسام تُضاف فقط حين يحتاجها السؤال ──
+# سؤال يذكر شهراً أو فترة نسبية يحتاج تاريخ اليوم لتحديد السنة
+_DATE_QUESTION_RE = re.compile(
+    r"يناير|فبراير|مارس|[أا]بريل|مايو|يونيو|يوليو|[أا]غسطس|سبتمبر|[أا]كتوبر|نوفمبر|ديسمبر"
+    r"|\b(january|february|march|april|may|june|july|august|september|october|november|december)\b"
+    r"|(هذا|هذه) (الشهر|العام|السنة|الأسبوع)|(الشهر|العام|الأسبوع) (الحالي|الماضي|السابق)"
+    r"|السنة (الحالية|الماضية|السابقة)|\bاليوم\b|\bأمس\b"
+    r"|\b(this|last) (week|month|year)\b|\btoday\b|\byesterday\b",
+    re.IGNORECASE)
+
+_ANALYSIS_RE = re.compile(r"حلّ?ل|تحليل|\banaly[sz]|\banalysis\b", re.IGNORECASE)
+
+_QA_ANALYSIS_PLAN_RULES = (
+    "هذا سؤال تحليلي. إن وُجد في الـ Schema عمود للخطة أو الهدف مع عمود للمنفَّذ فاجعل الاستعلامات:\n"
+    "• الإجمالي: المنفَّذ والخطة والفرق ونسبة التحقيق المئوية محسوبة في SQL (استخدم NULLIF للمقام).\n"
+    "• المقارنة: نفس المقاييس للفترة المطلوبة والفترة السابقة المماثلة لها (مع السنة).\n"
+    "• التوزيع حسب الفئة الأهم (مثل خط الإنتاج) بنفس المقاييس.\n"
+    "• العناصر المتأخرة عن الخطة (HAVING الفرق أكبر من صفر) مرتبة بالعجز تنازلياً.\n"
+    "لا تضف توزيعاً لا يفيد القرار (مثل حالة الأمر) إلا إذا سأل عنه المستخدم."
+)
+
+_QA_ANALYSIS_ANSWER_HINT = (
+    "إن احتوت DATA على منفَّذ وخطة فاذكر في أول الجواب نسبة التحقيق والعجز، ثم المقارنة "
+    "بالفترة السابقة إن وُجدت."
+)
+
+# صفوف مجموعات البيانات الداعمة (من الثانية فما بعد) في مرحلة الإجابة السحابية
+_QA_SUPPORT_MAX_ROWS = 20
+# أعمدة لا معنى لجمعها عند تلخيص الصفوف غير المعروضة
+_NON_ADDITIVE_RE = re.compile(r"نسب[ةه]|متوسط|وسيط|سعر|percent|pct|ratio|rate|avg|average|median|price|%", re.I)
+
+
 # ── System Prompt الثابت ──────────────────────────────────────
 DEFAULT_AI_RULES = """أنت محلل بيانات محترف ومهمتك إنتاج استعلام SQL صحيح قابل للتنفيذ على DuckDB.
 
@@ -329,6 +362,17 @@ SQL_PLAN_CONSTRAINTS = """- كل استعلام للقراءة فقط (SELECT أ
 - لا تخمّن جداول أو أعمدة أو علاقات ربط غير موجودة.
 - أسماء الأعمدة بين علامتي اقتباس مزدوجتين والقيم النصية بين مفردتين؛ يُمنع backticks (`).
 - الجداول قد تكون مفلترة مسبقاً؛ أضف WHERE فقط لشروط ذكرها المستخدم صراحةً."""
+
+# قيود خطة سؤال وجواب: ما لا تذكره قواعد الخطة فقط
+QA_PLAN_CONSTRAINTS = """- بلا فواصل منقوطة، والقيم النصية بين علامتي اقتباس مفردتين؛ يُمنع backticks (`).
+- لا تستخدم LIMIT أو TOP أو FETCH FIRST إلا إذا طلب المستخدم عدداً محدداً من الصفوف.
+- الجداول قد تكون مفلترة مسبقاً؛ أضف WHERE فقط لشروط ذكرها المستخدم صراحةً."""
+
+KNOWLEDGE_RULES_PLAN = (
+    "ملف معرفة مُستخرج مسبقاً عن البيانات (للفهم فقط). "
+    "استخدم أسماء الأعمدة والقيم كما وردت حرفياً."
+)
+KNOWLEDGE_RULES_ANSWER = "وحدات وتحذيرات الأعمدة (للفهم فقط):"
 
 # قسم سياق المعرفة المُضاف للـ prompts (راجع core/knowledge_manager.py::build_context)
 KNOWLEDGE_RULES = (
@@ -444,6 +488,21 @@ class PromptBuilder:
     # ──────────────────────────────────────────────────────────
     #  أقسام ذاكرة المحادثة (راجع conversation_context)
     # ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _date_text(question: str) -> str:
+        """تاريخ اليوم وقاعدة السنة، فقط لسؤال يذكر شهراً أو فترة نسبية."""
+        if not _DATE_QUESTION_RE.search(question or ""):
+            return ""
+        return (
+            f"تاريخ اليوم: {date.today().isoformat()}. الشهر المذكور بلا سنة هو أحدث شهر بهذا "
+            "الاسم لا يتجاوز تاريخ اليوم، فأضف شرط السنة صراحةً، ما لم تُورَّث سنة من "
+            "المحادثة أو يطلب المستخدم كل السنوات."
+        )
+
+    def _date_parts(self, question: str) -> list:
+        text = self._date_text(question)
+        return [self._section("CURRENT DATE", text)] if text else []
 
     @staticmethod
     def _definitions_text() -> str:
@@ -573,6 +632,7 @@ class PromptBuilder:
         # 5b. الأسئلة السابقة ونتائجها، قريبة من السؤال الحالي
         parts.extend(self._sql_memory_parts())
         parts.extend(self._definition_parts())
+        parts.extend(self._date_parts(question))
 
         # 6. Question
         parts.append(self._section("QUESTION", question))
@@ -738,12 +798,12 @@ class PromptBuilder:
         return hints.get(result_type, f"نوع النتيجة: {result_type}")
 
     @trace_calls
-    def _knowledge_parts(self, knowledge_context: Optional[str]) -> list:
+    def _knowledge_parts(self, knowledge_context: Optional[str], rules: Optional[str] = None) -> list:
         """قسم [DATA CONTEXT] (قائمة فارغة لو لا سياق معرفة)."""
         ctx = (knowledge_context or "").strip()
         if not ctx:
             return []
-        rules = KNOWLEDGE_RULES_LITE if self.lite else KNOWLEDGE_RULES
+        rules = KNOWLEDGE_RULES_LITE if self.lite else (rules or KNOWLEDGE_RULES)
         return [self._section("DATA CONTEXT", rules + "\n\n" + ctx)]
 
     @trace_calls
@@ -975,6 +1035,7 @@ class PromptBuilder:
         parts.extend(self._examples_parts("plan"))
         parts.extend(self._question_memory_parts())
         parts.extend(self._definition_parts())
+        parts.extend(self._date_parts(question))
         parts.append(self._section("QUESTION", question))
         parts.append("JSON PLAN:")
         prompt = "\n\n".join(parts)
@@ -1214,7 +1275,7 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
 
         parts = [
             self._section("RULES", self._qa_plan_rules()),
-            self._section("SQL CONSTRAINTS", SQL_PLAN_CONSTRAINTS),
+            self._section("SQL CONSTRAINTS", QA_PLAN_CONSTRAINTS),
             self._section("SCHEMA", self._build_schema()),
         ]
         if self.relations:
@@ -1222,7 +1283,8 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         sample_text = self._build_samples()
         if sample_text:
             parts.append(self._section("SAMPLE DATA", sample_text))
-        parts.extend(self._knowledge_parts(self._limit_text(knowledge_context, _QA_PLAN_KNOWLEDGE_MAX_CHARS)))
+        parts.extend(self._knowledge_parts(
+            self._limit_text(knowledge_context, _QA_PLAN_KNOWLEDGE_MAX_CHARS), KNOWLEDGE_RULES_PLAN))
         parts.extend(self._examples_parts("plan"))
         summary_text = self._format_qa_summary(summary, False)
         if summary_text:
@@ -1232,6 +1294,9 @@ CREATE)، متوافقاً مع DuckDB، ويستخدم فقط الجداول و
         if history_text:
             parts.append(self._section("PREVIOUS Q&A", history_text))
         parts.extend(self._definition_parts())
+        if _ANALYSIS_RE.search(question):
+            parts.append(self._section("ANALYSIS", _QA_ANALYSIS_PLAN_RULES))
+        parts.extend(self._date_parts(question))
         parts.append(self._section("QUESTION", question))
         parts.append("JSON PLAN:")
         prompt = "\n\n".join(parts)
@@ -1295,7 +1360,9 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
         return ""
 
     @trace_calls
-    def _qa_answer_rules(self, answer_length: str) -> str:
+    def _qa_answer_rules(self, answer_length: str, *, has_empty: bool = True,
+                         has_failed: bool = True, has_notes: bool = True,
+                         has_memory: bool = True) -> str:
         """
         🆕 قواعد كتابة الجواب — تصف الأسلوب المطلوب (محلل بيانات يتحدث
         بشكل طبيعي ومهني، الأرقام أولاً، بلا مقدمات أو حشو) بدل سرد
@@ -1327,7 +1394,7 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
                 "السؤال تحليلياً أو يحتمل قراراً."
             )
 
-        return (
+        intro = (
             "أنت محلل بيانات خبير يرد على مدير سأل عن بياناته. اكتب بالعربية الفصحى السليمة "
             "الواضحة (راجع إملاءك ونحوك قبل الإرسال)، بأسلوب طبيعي ومهني كأنك تشرح له وجهاً "
             "لوجه، بصيغة Markdown. البيانات في قسم DATA هي نتائج استعلامات نُفِّذت فعلاً "
@@ -1344,28 +1411,24 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
             "• عند عرض جدول استخدم جدول Markdown حقيقياً (رأس + صف فاصل '---' + الصفوف). لا تستخدم "
             "كتل الكود (```) ولا عنواناً رئيسياً بـ '#' أو '##'. لا تذكر SQL أو أسماء الجداول التقنية.\n"
             "• أجب بنفس لغة سؤال المستخدم، ولا تذكر أنك نموذج ولا تصف خطوات التحليل.\n\n"
-            "قواعد الدقة:\n"
-            "1. استخدم فقط الأرقام والأسماء الموجودة حرفياً في DATA — لا تخترع ولا تقدّر. الحسابات "
-            "البسيطة (فرق، نسبة، مجموع) مسموحة بشرط أن تكون صحيحة.\n"
-            "2. إذا كانت نتيجة استعلام فارغة (0 صف) فلا تستنتج منها وحدها أن الكيان المسؤول عنه "
-            "غير موجود: ابحث أولاً في بقية مجموعات DATA وفي قسم NOTES (إن وُجد) — فقد يكون السبب "
-            "اختلاف كتابة الاسم (لغة أو رموز) لا غياب البيانات، وقد يظهر الكيان نفسه بكتابته "
-            "الفعلية في استعلام آخر (مثل جدول مقارنة بين كل العملاء). عندها اعتمد تلك الصف/الصفوف "
-            "بأرقامها وأجب بها مباشرة دون أن تبدأ بعبارة 'لا توجد بيانات'. لا تقل إن البيانات غير "
-            "متوفرة إلا إذا لم تجد الكيان في أي مجموعة DATA إطلاقاً، وعندها اذكر الشرط الذي طُبِّق "
-            "كما فهمته.\n"
-            "3. الاستعلامات المذكورة في FAILED QUERIES لم تكتمل: لا تبنِ عليها أي رقم، وأشر في "
-            "جملة واحدة إلى أن جزءاً من التحليل لم يكتمل.\n"
-            "4. فرِّق بين الحقيقة (ما تقوله البيانات) والرأي. الأسباب المحتملة تُكتب كاحتمالات "
-            "('يبدو أن'، 'قد يعود إلى') لأن البيانات لا تثبت السببية. لا تستخدم معلومات من خارج البيانات.\n"
-            "5. CONVERSATION SUMMARY وPREVIOUS Q&A سياق للمحادثة فقط: افهم منهما ما يشير إليه "
-            "السؤال الجديد ('وماذا عن...') واربط الإجابة بما سبق عند الحاجة دون تكراره، لكن الأرقام "
-            "الجديدة تؤخذ من DATA فقط. عند التعارض فـ DATA هي المعتمدة.\n"
-            "6. قسم NOTES (إن وُجد) ملاحظات من النظام عن استعلامات رجعت فارغة بسبب عدم تطابق "
-            "كتابة قيمة نصية، مع أقرب القيم الموجودة فعلاً. هي للفهم فقط وليست مصدراً لأرقام، "
-            "ولا تذكرها للمستخدم بصيغة تقنية.\n\n"
-            + length_rules
         )
+        rules = [
+            (True,
+             'استخدم فقط الأرقام والأسماء الموجودة حرفياً في DATA — لا تخترع ولا تقدّر. الحسابات البسيطة (فرق، نسبة، مجموع) مسموحة بشرط أن تكون صحيحة.'),
+            (has_empty or has_notes,
+             "إذا كانت نتيجة استعلام فارغة (0 صف) فلا تستنتج منها وحدها أن الكيان المسؤول عنه غير موجود: ابحث أولاً في بقية مجموعات DATA وفي قسم NOTES (إن وُجد) — فقد يكون السبب اختلاف كتابة الاسم (لغة أو رموز) لا غياب البيانات، وقد يظهر الكيان نفسه بكتابته الفعلية في استعلام آخر (مثل جدول مقارنة بين كل العملاء). عندها اعتمد تلك الصف/الصفوف بأرقامها وأجب بها مباشرة دون أن تبدأ بعبارة 'لا توجد بيانات'. لا تقل إن البيانات غير متوفرة إلا إذا لم تجد الكيان في أي مجموعة DATA إطلاقاً، وعندها اذكر الشرط الذي طُبِّق كما فهمته."),
+            (has_failed,
+             'الاستعلامات المذكورة في FAILED QUERIES لم تكتمل: لا تبنِ عليها أي رقم، وأشر في جملة واحدة إلى أن جزءاً من التحليل لم يكتمل.'),
+            (True,
+             "فرِّق بين الحقيقة (ما تقوله البيانات) والرأي. الأسباب المحتملة تُكتب كاحتمالات ('يبدو أن'، 'قد يعود إلى') لأن البيانات لا تثبت السببية. لا تستخدم معلومات من خارج البيانات."),
+            (has_memory,
+             'CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود من السؤال الجديد فقط، وربط الإجابة بما سبق دون تكراره.'),
+            (has_notes,
+             'قسم NOTES (إن وُجد) ملاحظات من النظام عن استعلامات رجعت فارغة بسبب عدم تطابق كتابة قيمة نصية، مع أقرب القيم الموجودة فعلاً. هي للفهم فقط وليست مصدراً لأرقام، ولا تذكرها للمستخدم بصيغة تقنية.'),
+        ]
+        numbered = "".join(
+            f"{i}. {text}\n" for i, text in enumerate((t for on, t in rules if on), 1))
+        return intro + "قواعد الدقة:\n" + numbered + "\n" + length_rules
 
     @trace_calls
     def _qa_answer_rules_lite(self, answer_length: str) -> str:
@@ -1480,25 +1543,40 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
         for i, ds in enumerate(datasets, 1):
             df = ds["df"]
             cols = list(df.columns)
+            # الأولى تجيب السؤال فتُرسَل كاملة (حتى السقف)؛ لو فشل استعلام فلا يُعرف أيها الأولى
+            limit = _QA_DATA_MAX_ROWS_PER_DATASET
+            if i > 1 and not failed and not self._is_time_series(df):
+                limit = _QA_SUPPORT_MAX_ROWS
             header = f"-- بيانات {i}: {ds['title']} ({len(df)} صف) --"
             if df.empty:
                 data_parts.append(f"{header}\n(لا توجد صفوف مطابقة)")
                 continue
-            shown = df.head(_QA_DATA_MAX_ROWS_PER_DATASET)
+            shown = df.head(limit)
             lines = [" | ".join(str(c) for c in cols)]
             for row in shown.to_dict(orient="records"):
                 lines.append(" | ".join(self._fmt_cell(row.get(c, "")) for c in cols))
             if len(df) > len(shown):
                 lines.append(f"(معروض أول {len(shown)} صفاً من إجمالي {len(df)} صفاً)")
+                rest_totals = self._totals_text(df.iloc[len(shown):])
+                if rest_totals:
+                    lines.append(f"(مجموع الصفوف غير المعروضة: {rest_totals})")
             data_parts.append(header + "\n" + "\n".join(lines))
 
-        parts = [self._section("RULES", self._qa_answer_rules(answer_length))]
-        parts.append(self._section("STYLE EXAMPLE", self._qa_style_example(answer_length)))
-        parts.extend(self._knowledge_parts(knowledge_context))
         summary_text = self._format_qa_summary(summary, False)
+        history_text = self._format_qa_history(history, compact=False)
+        rules = self._qa_answer_rules(
+            answer_length,
+            has_empty=any(ds["df"].empty or bool(ds["df"].isna().all().all()) for ds in datasets),
+            has_failed=bool(failed), has_notes=bool(notes),
+            has_memory=bool(summary_text or history_text),
+        )
+        if _ANALYSIS_RE.search(question):
+            rules += "\n• " + _QA_ANALYSIS_ANSWER_HINT
+        parts = [self._section("RULES", rules)]
+        parts.append(self._section("STYLE EXAMPLE", self._qa_style_example(answer_length)))
+        parts.extend(self._knowledge_parts(knowledge_context, KNOWLEDGE_RULES_ANSWER))
         if summary_text:
             parts.append(self._section("CONVERSATION SUMMARY", summary_text))
-        history_text = self._format_qa_history(history, compact=False)
         if history_text:
             parts.append(self._section("PREVIOUS Q&A", history_text))
         parts.append(self._section("DATA", "\n\n".join(data_parts)))
@@ -1507,11 +1585,12 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
         if failed:
             failed_text = "\n".join(f"- {f['title']}: {f.get('error', '')}" for f in failed)
             parts.append(self._section("FAILED QUERIES", failed_text))
-        reminder = (
-            "اعتمد على DATA الحالية وحدها في الأرقام؛ السجل والملخص لفهم السياق فقط. "
-            "إن كان السؤال متابعة (مثل «لآخر يوم فقط») فأجب عن كل ما تغطيه DATA ما لم "
-            "يطلب المستخدم مجموعة محددة."
-        )
+        reminder = "الأرقام من DATA الحالية وحدها."
+        if summary_text or history_text:
+            reminder += (
+                " إن كان السؤال متابعة (مثل «لآخر يوم فقط») فأجب عن كل ما تغطيه DATA ما لم "
+                "يطلب المستخدم مجموعة محددة."
+            )
         parts.append(self._section("REMINDER", reminder))
         parts.append(self._section("QUESTION", question))
         parts.append("الإجابة (Markdown):")
@@ -1522,6 +1601,27 @@ CONVERSATION SUMMARY وPREVIOUS Q&A لفهم المقصود وورِّث منه�
             len(prompt), len(datasets), answer_length,
         )
         return prompt
+
+    @staticmethod
+    def _is_time_series(df) -> bool:
+        """السلسلة الزمنية لا تُقتطع: أحدث فتراتها في آخرها."""
+        if df.shape[1] == 0:
+            return False
+        name, first = str(df.columns[0]), df.iloc[:, 0]
+        return pd.api.types.is_datetime64_any_dtype(first) or bool(
+            re.search(r"تاريخ|التاريخ|شهر|يوم|سنة|سنه|أسبوع|اسبوع|date|month|day|year|week", name, re.I))
+
+    @classmethod
+    def _totals_text(cls, df) -> str:
+        """مجاميع الأعمدة القابلة للجمع فقط (لا معرّفات ولا نسب ولا متوسطات ولا أسعار)."""
+        parts = []
+        for col in df.columns:
+            series = df[col]
+            if (not pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series)
+                    or _FACTS_SKIP_SUM_RE.search(str(col)) or _NON_ADDITIVE_RE.search(str(col))):
+                continue
+            parts.append(f"{col} = {cls._fmt_cell(float(series.sum()))}")
+        return "، ".join(parts)
 
     # ──────────────────────────────────────────────────────────
     #  🆕 تحديث الملخص التراكمي للمحادثة (استفسار منفصل — داخلي)
@@ -1821,6 +1921,8 @@ Rules:
                 parts.append(self._lite_section("PREVIOUS QUESTIONS", history_text))
             if self._definitions_text():
                 parts.append(self._lite_section("USER DEFINITIONS", self._definitions_text()))
+            if self._date_text(question):
+                parts.append(self._lite_section("CURRENT DATE", self._date_text(question)))
             parts.append(self._lite_section("QUESTION", question))
             if PROMPT_RULES_REMINDER and reminder:
                 parts.append(self._lite_section("REMINDER", reminder))

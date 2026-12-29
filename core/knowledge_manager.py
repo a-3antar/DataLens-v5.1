@@ -1591,11 +1591,14 @@ class KnowledgeManager:
             if filtered:
                 head.append("تنبيه: بيانات هذا الاستعلام مفلترة؛ الإحصاءات والقيم أدناه تخص البيانات الكاملة وقد تختلف.")
             blocks = ["\n".join(head)]
-            if sem["project"] and sem["project"].get("summary"):
+            # مرحلة الإجابة لا تكتب SQL: لا ملخص مشروع ولا أغراض جداول ولا علاقات
+            if mode != "answer" and sem["project"] and sem["project"].get("summary"):
                 blocks.append("ملخص المشروع: " + sem["project"]["summary"][:400 if mode == "sql" else 900])
 
             for _, _, a, colscore in scored:
-                blocks.append(self._table_block(a, prof.get(a), sem["tables"].get(a), colscore, mode, send_values))
+                block = self._table_block(a, prof.get(a), sem["tables"].get(a), colscore, mode, send_values)
+                if block:
+                    blocks.append(block)
 
             if mode == "answer" and send_values:
                 ins = [(score(i.get("title"), i.get("text")), i) for i in self.get_insights()]
@@ -1603,6 +1606,9 @@ class KnowledgeManager:
                 if ins:
                     blocks.append("ملاحظات سابقة (استنتاجات آلية قد لا تكون محدّثة):\n" +
                                   "\n".join(f"• {i['title']}: {i['text']}" for i in ins))
+
+            if mode == "answer" and len(blocks) == 1:
+                return ""
 
             out, used = [], 0
             for b in blocks:
@@ -1625,6 +1631,16 @@ class KnowledgeManager:
         كتلة جدول واحد: سطر "جدول ..." ثم العلاقات ثم سطر "- عمود (دور): ..." لكل
         عمود. MergedPromptBuilder يقرأ هذه الصيغة حرفياً.
         """
+        if mode == "answer":
+            lines = []
+            for c in [c for c, s in colscore.items() if s > 0][:8]:
+                s = ((sem or {}).get("columns") or {}).get(c, {})
+                part = f"- {c}" + (f" ({s['unit']})" if s.get("unit") else "")
+                if s.get("warnings"):
+                    part += " | تحذير: " + "؛ ".join(s["warnings"][:2])
+                if part != f"- {c}":
+                    lines.append(part)
+            return "\n".join([f"جدول {alias}", *lines]) if lines else ""
         st = (sem or {}).get("table") or {}
         t = (prof or {}).get("table") or {}
         stale = " [قد تكون قديمة]" if (st.get("stale") or t.get("stale")) else ""
@@ -1636,14 +1652,10 @@ class KnowledgeManager:
         lines = [line + stale]
         if t.get("relations"):
             lines.append("علاقات: " + " ; ".join(t["relations"][:6]))
-        if mode == "answer":
-            matched = [c for c, s in colscore.items() if s > 0]
-            cols = matched[:8]
-        else:
-            order = list(colscore)
-            matched = [c for c in order if colscore[c] > 0]
-            cols = order if len(order) <= 14 else (matched + [c for c in order if c not in matched
-                                                              and (prof["columns"][c].get("role") in ("measure", "date"))])[:24]
+        order = list(colscore)
+        matched = [c for c in order if colscore[c] > 0]
+        cols = order if len(order) <= 14 else (matched + [c for c in order if c not in matched
+                                                          and (prof["columns"][c].get("role") in ("measure", "date"))])[:24]
         for c in cols:
             cp = (prof or {}).get("columns", {}).get(c, {})
             s = ((sem or {}).get("columns") or {}).get(c, {})
