@@ -161,7 +161,8 @@ _rag_context(question, schema, dashboard_id) يسترجع أوصاف أعمدة 
 الالتقاط: _capture_example(...) بعد نجاح استعلام بنتيجة غير فارغة (ask؛ والاستعلام الأول
 من answer_question لأنه الذي يجيب السؤال مباشرة) يُرسَل إلى خيط خلفية مستقل (executor بعامل
 واحد مع copy_context) فلا يتأخر الرد بسبب التضمين. أخطاؤه تُسجَّل فقط.
-أسئلة المتابعة المعتمدة على ذاكرة المحادثة (depends_on_memory) لا تُلتقط.
+أسئلة المتابعة المعتمدة على ذاكرة المحادثة (depends_on_memory) لا تُلتقط، وفي
+answer_question لا يُلتقط أيضاً ما يفلتر بقيمة نصية لم ترد في السؤال مع وجود محادثة سابقة.
 التتبّع: result["rag"] (عند الاستخدام فقط) = {"columns": [{"ref","score","ambiguous"}],
 "examples": [{"ref","score","question","sql"}]} — ما استُرجع لهذا السؤال (قد يستبعد
 PromptBuilder منه ما لا يتسع له schema الـ prompt)، وهو ما تقرؤه الواجهة وأداة القياس،
@@ -531,22 +532,42 @@ class AIManager:
                 return
             send_values = self._rag_send_values()
             db_path = self.db.db_path
+            relations = self.db.get_relations()
             _RAG_EXECUTOR.submit(
                 contextvars.copy_context().run, self._capture_job,
-                db_path, question, sql, schema, send_values)
+                db_path, question, sql, schema, send_values, relations)
         except Exception as e:
             logger.debug("rag capture skipped: %s", e)
 
     @staticmethod
-    def _capture_job(db_path, question: str, sql: str, schema: dict, send_values: bool) -> None:
+    def _capture_job(db_path, question: str, sql: str, schema: dict, send_values: bool,
+                     relations: Optional[list] = None) -> None:
         """جسم مهمة الالتقاط في الخلفية (يحمّل المضمِّن بحجب عند أول استخدام)."""
         try:
             from core import rag_index
             r = rag_index.add_example(db_path, question, sql, schema, source="live",
-                                      send_values=send_values)
+                                      send_values=send_values, relations=relations)
             logger.debug("rag capture: %s", r)
         except Exception as e:
             logger.warning("rag capture failed: %s", e)
+
+    @staticmethod
+    @trace_calls
+    def _filters_unasked_value(question: str, sql: str, schema: dict) -> bool:
+        """
+        هل يفلتر SQL بقيمة نصية لم ترد في السؤال؟ مع وجود محادثة سابقة يعني ذلك غالباً
+        فلتراً موروثاً. تقدير محافظ: عند أي خلل يُعدّ كذلك فلا يُلتقط المثال.
+        """
+        try:
+            from core import rag_index
+            refs = rag_index.extract_sql_refs(sql, schema) or {}
+            asked = question.casefold()
+            return any(
+                str(v).strip("% ").casefold() not in asked
+                for lit in refs.get("string_literals") or [] for v in lit["values"])
+        except Exception as e:
+            logger.debug("rag literal inheritance check failed: %s", e)
+            return True
 
     @trace_calls
     def _lite_context(self, question: str, schema: dict, relations: list,
@@ -1812,7 +1833,10 @@ class AIManager:
         # 🆕 التقاط مثال RAG: الاستعلام الأول في الخطة هو الذي يجيب السؤال مباشرة (قاعدة
         # الخطة)، أما الداعمة فلا تصلح مثالاً لهذا السؤال. يُلتقط فقط لو نجح بنتيجة غير فارغة.
         first = executed[0]
-        if first["ok"]:
+        # سؤال المتابعة، أو فلتر موروث من المحادثة، لا يصلح مثالاً مستقلاً
+        inherited = bool(history_turns or summary) and first["ok"] \
+            and self._filters_unasked_value(question, first["sql"], schema)
+        if first["ok"] and not inherited and not depends_on_memory(question, first["sql"]):
             self._capture_example(question, first["sql"], first["df"], schema)
 
         # ── المرحلة ٣: كتابة الإجابة (بيانات كاملة بلا اقتطاع؛ lite: صفوف أقل + FACTS) ──

@@ -803,17 +803,85 @@ def _sql_fingerprint(sql: str) -> str:
     return hashlib.sha1(" ".join(sql.split()).lower().encode("utf-8")).hexdigest()
 
 
+# ─── قواعد رفض الالتقاط (فهرس نظيف لا يتلوّث من جديد) ─────────
+# أسئلة لا تُفهم خارج محادثتها. «السابق» وحدها لا تكفي («مقارنة بالشهر السابق» سؤال مستقل)
+_FOLLOW_UP_TEXT_RE = re.compile(
+    r"(الجدول|[اإ]لجدول|ال[اإ]جاب[ةه]|الجواب|النتيج[ةه]|القائم[ةه])\s+السابق"
+    r"|(^|\s)(منهم|منها|لهم|كمان|هؤلاء)(\s|$|[؟?،,])"
+    r"|^\s*([اإ]حذف|وماذا|وكم|وما|ماذا عن|طب|طيب|نفس)(\s|$)")
+
+# أسباب عزل عيبها في الـ SQL نفسه: يُرفض الاستعلام مهما كان نص السؤال.
+# باقي الأسباب (متابعة، فلتر لم يُطلب) يُرفض معها المثال نفسه (السؤال + SQL) فقط.
+_BAD_SQL_REASONS = frozenset({
+    "gauge_shape", "remaining_without_good", "wrong_plan_remaining",
+    "weight_without_quantity", "bad_status_value", "join_missing_code",
+})
+
+
+def _join_is_complete(sql: str, tables: list, relations: Optional[list]) -> bool:
+    """
+    لو استعمل الاستعلام جدولين بينهما علاقات مسجَّلة، يجب أن تظهر كل علاقة كشرط
+    مساواة (أو USING). ربط ناقص المفتاح يكرر الصفوف فتتضخم المجاميع.
+    """
+    needed = [r for r in relations or []
+              if r.get("from_table") in tables and r.get("to_table") in tables
+              and r.get("from_table") != r.get("to_table")]
+    if not needed or re.search(r"\bUNION\b", sql, re.IGNORECASE):
+        return True
+    text = sql.replace('"', "")
+    text = re.sub(r"\bCAST\s*\(\s*([\w.]+)\s+AS\s+\w+\s*\)", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b[^\W\d]\w*\.", "", text).casefold()
+    using = {c.strip() for group in re.findall(r"\busing\s*\(([^)]*)\)", text)
+             for c in group.split(",")}
+    for r in needed:
+        a, b = str(r["from_col"]).casefold(), str(r["to_col"]).casefold()
+        if a == b and a in using:
+            continue
+        pair = rf"(?<!\w){re.escape(a)}\s*=\s*{re.escape(b)}(?!\w)|(?<!\w){re.escape(b)}\s*=\s*{re.escape(a)}(?!\w)"
+        if not re.search(pair, text):
+            return False
+    return True
+
+
+def _known_example(conn, scope: str, model: str, fp: str, ref: str, q_clean: str) -> str:
+    """سبب عدم الحفظ بالنظر إلى المخزَّن: "quarantined" | "exists" | "duplicate_question" | ""."""
+    for r in conn.execute(
+            "SELECT ref, signature, payload FROM rag_index "
+            "WHERE kind='example_quarantine' AND scope=? AND (ref=? OR signature=?)",
+            (scope, ref, fp)).fetchall():
+        if r["ref"] == ref:
+            return "quarantined"
+        try:
+            why = json.loads(r["payload"]).get("quarantine_reason") or []
+        except ValueError:
+            why = []
+        if _BAD_SQL_REASONS.intersection(why):
+            return "quarantined"
+    wanted = normalize_text(q_clean)
+    rows = conn.execute(
+        "SELECT signature, text FROM rag_index WHERE kind='example' AND scope=? AND model=?",
+        (scope, model)).fetchall()
+    if any(r["signature"] == fp for r in rows):
+        return "exists"
+    if any(normalize_text(r["text"]) == wanted for r in rows):
+        return "duplicate_question"
+    return ""
+
+
 @trace_calls
 def add_example(
     db_path, question: str, sql: str, schema: dict, *, scope: str = "", source: str = "live",
     send_values: bool = True, embedder: Optional[Embedder] = None,
+    relations: Optional[list] = None,
 ) -> dict:
     """
     حفظ مثال (سؤال → SQL) نُفِّذ بنجاح وبنتيجة غير فارغة — الفحص على المستدعي (ai_manager).
     حاجب (تضمين واحد) فيُستدعى من الخلفية فقط. يرجع {"ok": bool, "reason": str}:
-    ok=True مع reason="exists" لو المثال محفوظ سابقاً (بلا إعادة تضمين).
+    ok=True مع reason="exists" لو نفس الـ SQL محفوظ سابقاً ولو بسؤال آخر (بلا إعادة تضمين).
+    relations (اختياري): علاقات المشروع (db.get_relations) لرفض JOIN ناقص المفاتيح.
     الأسباب الرافضة: disabled، question_too_short، not_select، sql_length،
-    limit_without_request، no_known_tables، literals_disabled، embedder_unavailable، error.
+    limit_without_request، no_known_tables، literals_disabled، embedder_unavailable، error،
+    follow_up، incomplete_join، quarantined، duplicate_question.
     """
     try:
         if not is_enabled():
@@ -821,6 +889,8 @@ def add_example(
         q_clean = sanitize_question(question)
         if len(q_clean) < 3:
             return {"ok": False, "reason": "question_too_short"}
+        if _FOLLOW_UP_TEXT_RE.search(str(question)):
+            return {"ok": False, "reason": "follow_up"}
         sql = str(sql or "").strip().rstrip(";").strip()
         if not re.match(r"^\s*(SELECT|WITH)\b", sql, re.IGNORECASE) or ";" in sql:
             return {"ok": False, "reason": "not_select"}
@@ -834,6 +904,8 @@ def add_example(
         refs = extract_sql_refs(sql, schema)
         if refs is None:
             return {"ok": False, "reason": "no_known_tables"}
+        if not _join_is_complete(sql, refs["tables"], relations):
+            return {"ok": False, "reason": "incomplete_join"}
         if not send_values and (refs["string_literals"] or refs["other_literals"]):
             return {"ok": False, "reason": "literals_disabled"}
 
@@ -843,13 +915,9 @@ def add_example(
         if emb is None:
             return {"ok": False, "reason": "embedder_unavailable"}
 
-        def exists(conn):
-            return conn.execute(
-                "SELECT 1 FROM rag_index WHERE kind='example' AND scope=? AND ref=? AND model=?",
-                (scope, ref, emb.name)).fetchone() is not None
-
-        if _db(db_path, exists):
-            return {"ok": True, "reason": "exists"}
+        known = _db(db_path, lambda c: _known_example(c, scope, emb.name, fp, ref, q_clean))
+        if known:
+            return {"ok": known == "exists", "reason": known}
 
         vec = embed([q_clean], "query", emb)
         if vec is None:
@@ -900,6 +968,11 @@ def backfill_examples(db, schema: dict, *, send_values: bool = True, scope: str 
     """
     out = {"added": 0, "existing": 0, "skipped": {}}
     candidates: list = []
+    relations: list = []
+    try:
+        relations = db.get_relations()
+    except Exception as e:
+        logger.warning("rag.backfill_examples: reading relations failed: %s", e)
     try:
         for row in db.get_chat_history(limit=int(config.RAG_BACKFILL_CHAT_LIMIT)):
             data = row.get("result_data") or {}
@@ -920,7 +993,7 @@ def backfill_examples(db, schema: dict, *, send_values: bool = True, scope: str 
         if not question or not sql:
             continue
         r = add_example(db.db_path, question, sql, schema, scope=scope, source=source,
-                        send_values=send_values, embedder=embedder)
+                        send_values=send_values, embedder=embedder, relations=relations)
         if r["ok"] and r["reason"] == "exists":
             out["existing"] += 1
         elif r["ok"]:
@@ -1338,6 +1411,15 @@ def _selftest() -> int:
             check("add_example يقبل مثالاً سليماً", r["ok"] and not r["reason"])
             r = add_example(dbp, "اعرض إجمالي القطع السليمة لكل عميل", sql, schema, embedder=emb)
             check("add_example يتعرف على المكرر", r["reason"] == "exists")
+            r = add_example(dbp, "مجموع السليم حسب العميل", sql, schema, embedder=emb)
+            check("نفس الـ SQL بسؤال آخر لا يُكرَّر", r["reason"] == "exists")
+            r = add_example(dbp, "رتب الجدول السابق بالعميل", sql, schema, embedder=emb)
+            check("سؤال المتابعة يُرفض", r["reason"] == "follow_up")
+            rels = [{"from_table": "a", "to_table": "b", "from_col": c, "to_col": c} for c in ("x", "y")]
+            check("JOIN ناقص المفتاح يُرفض",
+                  not _join_is_complete('SELECT 1 FROM a JOIN b ON a."x"=b."x"', ["a", "b"], rels))
+            check("JOIN كامل يمر",
+                  _join_is_complete('SELECT 1 FROM a JOIN b ON a."x"=b."x" AND a."y"=b."y"', ["a", "b"], rels))
             r = add_example(dbp, "اعرض أول عملاء", sql + " LIMIT 5", schema, embedder=emb)
             check("LIMIT بلا رقم في السؤال يُرفض", r["reason"] == "limit_without_request")
             r = add_example(dbp, "إجمالي السليم للعميل روفا",
