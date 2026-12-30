@@ -147,7 +147,8 @@ LAYER_RAG = "rag"
 
 ROLES = ("id", "category", "measure", "date", "text", "boolean", "constant")
 AGGREGATIONS = ("SUM", "AVG", "MEDIAN", "COUNT", "COUNT DISTINCT", "MIN", "MAX", "NONE")
-EDITABLE_FIELDS = ("description", "synonyms", "aggregation")
+# الحقول التي يملك المستخدم تعديلها يدوياً؛ تُحفظ عند إعادة التوليد وتقبل الاستعادة
+EDITABLE_FIELDS = ("description", "synonyms", "unit", "aggregation")
 
 _DB_TIMEOUT = 30
 _SEMANTIC_CHUNK_COLUMNS = 20     # أعمدة الجدول في استدعاء AI واحد (تفادي اقتطاع الرد)
@@ -1471,7 +1472,7 @@ class KnowledgeManager:
 
     @trace_calls
     def save_user_edit(self, alias: str, column: str, fields: dict) -> dict:
-        """حفظ تعديل يدوي لوصف/مرادفات/تجميع عمود (user_edited=1)."""
+        """حفظ تعديل يدوي لوصف/مرادفات/وحدة/تجميع عمود (user_edited=1)."""
         try:
             clean = {}
             if "description" in fields:
@@ -1481,6 +1482,9 @@ class KnowledgeManager:
                 if isinstance(syn, str):
                     syn = re.split(r"[,،;\n]", syn)
                 clean["synonyms"] = _str_list(syn, 12, 40)
+            if "unit" in fields:
+                # نفس حد طول وحدة الـ AI؛ القيمة الفارغة مقبولة وتعني "بلا وحدة"
+                clean["unit"] = _clip(fields["unit"], 40)
             if "aggregation" in fields:
                 agg = str(fields["aggregation"]).upper()
                 clean["aggregation"] = agg if agg in AGGREGATIONS else "NONE"

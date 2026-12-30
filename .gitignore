@@ -186,3 +186,4 @@ data/secret.key
 apply_patch.py
 /tests
 *.bak
+/data/log_analysis

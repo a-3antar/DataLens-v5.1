@@ -8,7 +8,7 @@ ui/knowledge.py
   أثناء التشغيل، وعند انتهائها يُعاد رسم الصفحة كاملة فيتوقف الاستطلاع. إن لم
   يتوفر st.fragment يُستخدم زر "تحديث الحالة" اليدوي.
 - الطبقتان ب وج تحملان وسم "مستنتج بالذكاء الاصطناعي"؛ تعديل المستخدم لوصف
-  عمود/مرادفاته/تجميعه يضع user_edited=1 ولا تستبدله إعادة التوليد.
+  عمود/مرادفاته/وحدته/تجميعه يضع user_edited=1 ولا تستبدله إعادة التوليد.
 - عند إيقاف إرسال القيم للـ AI تُعطَّل الطبقة ج ويُنبَّه المستخدم هنا.
 - Streamlit لا يسمح بتداخل expander داخل expander، لذا تفاصيل الأعمدة تُعرض
   بقائمة اختيار.
@@ -277,6 +277,7 @@ def _stat_lines(cp: dict) -> list:
 
 @trace_calls
 def _render_column_detail(km, alias, cols, sem_cols, settings) -> None:
+    """تفاصيل عمود واحد: إحصاءاته وأبرز قيمه، ونموذج تعديل وصفه الدلالي."""
     names = list(cols)
     if not names:
         return
@@ -300,27 +301,35 @@ def _render_column_detail(km, alias, cols, sem_cols, settings) -> None:
     with st.form(f"kn_edit_{ch}"):
         desc = st.text_area("الوصف", value=s.get("description", ""), key=f"kn_desc_{ch}", height=80)
         syn = st.text_input("المرادفات (مفصولة بفاصلة)", value="، ".join(s.get("synonyms", [])), key=f"kn_syn_{ch}")
+        # الوحدة نص حر لأن وحدات القياس تختلف من ملف لآخر
+        unit = st.text_input("الوحدة", value=s.get("unit") or "", key=f"kn_unit_{ch}",
+                             placeholder="مثال: جنيه، كجم، %، يوم")
         cur_agg = s.get("aggregation") if s.get("aggregation") in AGGREGATIONS else "NONE"
         agg = st.selectbox("طريقة التجميع", list(AGGREGATIONS), index=list(AGGREGATIONS).index(cur_agg),
                            key=f"kn_agg_{ch}")
         submitted = st.form_submit_button("💾 حفظ التعديل", type="primary", width="stretch")
     if submitted:
+        # نرسل الحقول التي تغيّرت فقط حتى لا يُعلَّم غيرها كتعديل يدوي
         fields = {}
         if desc.strip() != (s.get("description") or ""):
             fields["description"] = desc
         if [x.strip() for x in syn.replace("،", ",").split(",") if x.strip()] != s.get("synonyms", []):
             fields["synonyms"] = syn
+        if unit.strip() != (s.get("unit") or ""):
+            fields["unit"] = unit.strip()
         if agg != cur_agg:
             fields["aggregation"] = agg
         if not fields:
             notify("لا تغييرات للحفظ", kind="info")
         else:
             r = km.save_user_edit(alias, col, fields)
-            if r["ok"]:
+            if not r["ok"]:
+                st.error(r["error"])
+            elif "unit" in fields and not _unit_saved(km, alias, col, fields["unit"]):
+                st.error("لم تُحفظ الوحدة: طبقة التخزين (knowledge_manager) لا تقبل هذا الحقل بعد.")
+            else:
                 notify("تم حفظ التعديل (لن تستبدله إعادة التوليد)", kind="success")
                 st.rerun()
-            else:
-                st.error(r["error"])
 
     if s.get("user_edited"):
         if st.button("↺ استعادة توليد AI", key=f"kn_restore_{ch}", width="stretch"):
@@ -330,6 +339,13 @@ def _render_column_detail(km, alias, cols, sem_cols, settings) -> None:
                 st.rerun()
             else:
                 st.error(r["error"])
+
+
+@trace_calls
+def _unit_saved(km, alias, col, unit: str) -> bool:
+    """تتأكد بإعادة القراءة أن الوحدة خُزِّنت فعلاً، فلا تظهر رسالة نجاح كاذبة."""
+    saved = km.get_semantic()["tables"].get(alias, {}).get("columns", {}).get(col, {})
+    return (saved.get("unit") or "") == unit
 
 
 # ──────────────────────────────────────────────────────────────
